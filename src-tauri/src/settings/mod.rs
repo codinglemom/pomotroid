@@ -52,6 +52,9 @@ pub struct Settings {
     /// When true the dial arc starts full and subtracts; when false it fills from empty.
     pub dial_countdown: bool,
     pub timer_style: TimerStyle,
+    pub widget_style: String,
+    pub widget_scale: u32,
+    pub start_mode: String,
     pub theme_mode: String,
     pub theme_light: String,
     pub theme_dark: String,
@@ -93,6 +96,10 @@ pub struct Settings {
     pub window_width: Option<u32>,
     /// Last known window height (physical pixels). `None` = use OS default.
     pub window_height: Option<u32>,
+    /// Last known desktop widget X coordinate (physical pixels).
+    pub widget_x: Option<i32>,
+    /// Last known desktop widget Y coordinate (physical pixels).
+    pub widget_y: Option<i32>,
 }
 
 impl Default for Settings {
@@ -111,6 +118,9 @@ impl Default for Settings {
             long_breaks_enabled: true,
             dial_countdown: true,
             timer_style: TimerStyle::default(),
+            widget_style: "clock".to_string(),
+            widget_scale: 150,
+            start_mode: "normal".to_string(),
             theme_mode: "auto".to_string(),
             theme_light: "Fluent Calm Light".to_string(),
             theme_dark: "Fluent Calm Dark".to_string(),
@@ -154,6 +164,8 @@ impl Default for Settings {
             window_y: None,
             window_width: None,
             window_height: None,
+            widget_x: None,
+            widget_y: None,
         }
     }
 }
@@ -225,6 +237,19 @@ pub fn load(conn: &Connection) -> Result<Settings> {
             .get("timer_style")
             .and_then(|value| value.parse().ok())
             .unwrap_or(d.timer_style),
+        widget_style: map
+            .get("widget_style")
+            .filter(|value| validate_widget_style(value).is_ok())
+            .cloned()
+            .unwrap_or(d.widget_style),
+        widget_scale: map.get("widget_scale")
+            .and_then(|s| parse_widget_scale(s).ok())
+            .unwrap_or(d.widget_scale),
+        start_mode: map
+            .get("start_mode")
+            .filter(|v| validate_start_mode(v).is_ok())
+            .cloned()
+            .unwrap_or(d.start_mode),
         theme_mode: map
             .get("theme_mode")
             .cloned()
@@ -287,6 +312,8 @@ pub fn load(conn: &Connection) -> Result<Settings> {
         window_y: parse_opt_i32(&map, "window_y"),
         window_width: parse_opt_u32(&map, "window_width"),
         window_height: parse_opt_u32(&map, "window_height"),
+        widget_x: parse_opt_i32(&map, "widget_x"),
+        widget_y: parse_opt_i32(&map, "widget_y"),
     })
 }
 
@@ -316,6 +343,27 @@ pub fn validate_acrylic_transparency(value: &str) -> std::result::Result<u32, St
         .ok()
         .filter(|value| *value <= 100)
         .ok_or_else(|| "acrylic_transparency must be an integer from 0 to 100".to_string())
+}
+
+pub fn parse_widget_scale(value: &str) -> std::result::Result<u32, &'static str> {
+    match value.parse::<u32>() {
+        Ok(size @ (100 | 125 | 150 | 175 | 200)) => Ok(size),
+        _ => Err("widget_scale must be 100, 125, 150, 175 or 200"),
+    }
+}
+
+pub fn validate_widget_style(value: &str) -> std::result::Result<(), &'static str> {
+    match value {
+        "clock" | "progress-ring" | "progress-pie" => Ok(()),
+        _ => Err("widget_style must be clock, progress-ring, or progress-pie"),
+    }
+}
+
+pub fn validate_start_mode(value: &str) -> std::result::Result<(), &'static str> {
+    match value {
+        "normal" | "tray" | "widget" => Ok(()),
+        _ => Err("start_mode must be normal, tray, or widget"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -384,6 +432,7 @@ mod tests {
         assert!(!s.websocket_enabled);
         assert_eq!(s.websocket_port, 1314);
         assert_eq!(s.timer_style, TimerStyle::Ring);
+        assert_eq!(s.widget_style, "clock");
         assert_eq!(s.theme_mode, "auto");
         assert_eq!(s.theme_light, "Fluent Calm Light");
         assert_eq!(s.theme_dark, "Fluent Calm Dark");
@@ -468,6 +517,68 @@ mod tests {
             assert!(value.parse::<TimerStyle>().is_err(), "accepted {value:?}");
             save_setting(&conn, "timer_style", value).unwrap();
             assert_eq!(load(&conn).unwrap().timer_style, TimerStyle::Ring);
+        }
+    }
+
+    #[test]
+    fn adding_widget_scale_preserves_existing_timer_settings_and_history() {
+        let conn = setup();
+        conn.execute("DELETE FROM settings WHERE key='widget_scale'", []).unwrap();
+        save_setting(&conn, "widget_style", "progress-ring").unwrap();
+        conn.execute("INSERT INTO sessions (started_at, ended_at, round_type, duration_secs, completed) VALUES (1, 61, 'work', 60, 1)", []).unwrap();
+        conn.execute("INSERT INTO reward_ledger (source_session_id, kind, amount_minor, created_at) VALUES (1, 'income', 125, 61)", []).unwrap();
+        migrations::run(&conn).unwrap();
+        seed_defaults(&conn).unwrap();
+        assert_eq!(load(&conn).unwrap().widget_scale, 150);
+        assert_eq!(load(&conn).unwrap().widget_style, "progress-ring");
+        let history: (i64, i64) = conn.query_row(
+            "SELECT s.duration_secs, r.amount_minor FROM sessions s JOIN reward_ledger r ON r.source_session_id=s.id",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(history, (60, 125));
+        save_setting(&conn, "widget_scale", "200").unwrap();
+        seed_defaults(&conn).unwrap();
+        assert_eq!(load(&conn).unwrap().widget_scale, 200);
+        assert!(parse_widget_scale("0").is_err());
+    }
+
+    #[test]
+    fn widget_styles_survive_database_reopen_and_serialize_to_ipc_names() {
+        let path = std::env::temp_dir().join(format!(
+            "pomotroid-widget-style-{}-{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        for value in ["clock", "progress-ring", "progress-pie"] {
+            {
+                let conn = Connection::open(&path).unwrap();
+                migrations::run(&conn).unwrap();
+                validate_widget_style(value).unwrap();
+                save_setting(&conn, "widget_style", value).unwrap();
+            }
+            let conn = Connection::open(&path).unwrap();
+            seed_defaults(&conn).unwrap();
+            let loaded = load(&conn).unwrap();
+            assert_eq!(loaded.widget_style, value);
+            assert_eq!(serde_json::to_value(loaded).unwrap()["widget_style"], value);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn widget_style_rejects_unsupported_values_and_loads_clock_for_invalid_rows() {
+        let conn = setup();
+        assert_eq!(load(&conn).unwrap().widget_style, "clock");
+        seed_defaults(&conn).unwrap();
+        assert_eq!(get_setting(&conn, "widget_style").as_deref(), Some("clock"));
+
+        for value in ["", "ring", "Clock", "progress-ring ", "progress_pie"] {
+            assert!(validate_widget_style(value).is_err(), "accepted {value:?}");
+            save_setting(&conn, "widget_style", value).unwrap();
+            assert_eq!(load(&conn).unwrap().widget_style, "clock");
         }
     }
 
@@ -559,6 +670,7 @@ mod tests {
         save_setting(&conn, "work_rounds", "8").unwrap();
         save_setting(&conn, "always_on_top", "true").unwrap();
         save_setting(&conn, "timer_style", "hourglass").unwrap();
+        save_setting(&conn, "widget_style", "progress-pie").unwrap();
 
         // Simulate the reset_defaults command: wipe all rows then re-seed.
         save_setting(&conn, "acrylic_transparency", "100").unwrap();
@@ -574,6 +686,7 @@ mod tests {
         assert!(!s.always_on_top, "always_on_top must reset to default false");
         assert_eq!(s.acrylic_transparency, 48);
         assert_eq!(s.timer_style, TimerStyle::Ring);
+        assert_eq!(s.widget_style, "clock");
     }
 
     #[test]

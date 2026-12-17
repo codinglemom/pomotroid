@@ -29,7 +29,7 @@ pub enum Action {
 }
 
 enum Request {
-    Open(Rect),
+    Open(Anchor, PhysicalPosition<f64>),
     Ready(String, f64),
     Action(String, Action),
     Blur(String),
@@ -41,7 +41,8 @@ struct PanelQueue(mpsc::UnboundedSender<Request>);
 
 struct Panel {
     window: WebviewWindow,
-    anchor: Rect,
+    anchor: Anchor,
+    click: PhysicalPosition<f64>,
     deadline: Option<Instant>,
 }
 
@@ -55,8 +56,23 @@ pub(crate) fn start(app: &AppHandle) {
     tauri::async_runtime::spawn(run(app.clone(), receiver));
 }
 
-pub(super) fn open(app: &AppHandle, rect: Rect) {
-    let _ = send(app, Request::Open(rect));
+pub(super) fn open(app: &AppHandle, rect: Rect, click: PhysicalPosition<f64>) {
+    let anchor = Anchor::Tray(Bounds::tray_anchor(rect, click));
+    let _ = send(app, Request::Open(anchor, click));
+}
+
+#[tauri::command]
+pub async fn widget_open_menu(window: WebviewWindow, click_point: [f64; 2]) -> Result<(), String> {
+    if window.label() != "widget" {
+        return Err("this command requires the widget window".into());
+    }
+    let origin = window.inner_position().map_err(|e| e.to_string())?;
+    let scale = window.scale_factor().map_err(|e| e.to_string())?;
+    let click = PhysicalPosition::new(
+        f64::from(origin.x) + click_point[0] * scale,
+        f64::from(origin.y) + click_point[1] * scale,
+    );
+    send(window.app_handle(), Request::Open(Anchor::Widget, click))
 }
 
 pub(crate) fn dismiss(app: &AppHandle) {
@@ -110,9 +126,10 @@ async fn run(app: AppHandle, mut requests: mpsc::UnboundedReceiver<Request>) {
         };
 
         match request {
-            Some(Request::Open(anchor)) if available(&app) => {
+            Some(Request::Open(anchor, click)) if anchor.available(&app) => {
                 if let Some(current) = panel.as_mut().filter(|current| current.deadline.is_some()) {
                     current.anchor = anchor;
+                    current.click = click;
                     continue;
                 }
                 close(&mut panel);
@@ -124,6 +141,7 @@ async fn run(app: AppHandle, mut requests: mpsc::UnboundedReceiver<Request>) {
                         panel = Some(Panel {
                             window,
                             anchor,
+                            click,
                             deadline: Some(Instant::now() + READY_TIMEOUT),
                         });
                     }
@@ -138,7 +156,7 @@ async fn run(app: AppHandle, mut requests: mpsc::UnboundedReceiver<Request>) {
                 else {
                     continue;
                 };
-                if available(&app) {
+                if current.anchor.available(&app) {
                     match show(current, height) {
                         Ok(()) => {
                             current.deadline = None;
@@ -150,16 +168,19 @@ async fn run(app: AppHandle, mut requests: mpsc::UnboundedReceiver<Request>) {
                 close(&mut panel);
             }
             Some(Request::Action(label, action)) => {
-                if panel
+                if let Some(current) = panel
                     .as_ref()
-                    .is_some_and(|current| current.window.label() == label)
+                    .filter(|current| current.window.label() == label)
                 {
-                    let ready = panel
-                        .as_ref()
-                        .is_some_and(|current| current.deadline.is_none());
+                    let ready = current.deadline.is_none() && current.anchor.available(&app);
+                    let source = if ready && matches!(action, Action::Show) {
+                        crate::windows::window_screen_point(&current.window).or(Some(current.click))
+                    } else {
+                        None
+                    };
                     close(&mut panel);
-                    if ready && available(&app) {
-                        dispatch(&app, action);
+                    if ready {
+                        dispatch(&app, action, source);
                     }
                 }
             }
@@ -179,16 +200,28 @@ async fn run(app: AppHandle, mut requests: mpsc::UnboundedReceiver<Request>) {
                 }
             }
             Some(Request::Dismiss) => close(&mut panel),
-            Some(Request::Open(_)) => {}
+            Some(Request::Open(..)) => {}
             None => break,
         }
     }
 }
 
-fn available(app: &AppHandle) -> bool {
-    app.state::<Arc<TrayState>>()
-        .available
-        .load(std::sync::atomic::Ordering::Acquire)
+#[derive(Clone, Copy)]
+enum Anchor {
+    Tray(Bounds),
+    Widget,
+}
+
+impl Anchor {
+    fn available(self, app: &AppHandle) -> bool {
+        match self {
+            Self::Tray(_) => app
+                .state::<Arc<TrayState>>()
+                .available
+                .load(std::sync::atomic::Ordering::Acquire),
+            Self::Widget => app.get_webview_window("widget").is_some(),
+        }
+    }
 }
 
 fn build(app: &AppHandle, sequence: u64) -> tauri::Result<WebviewWindow> {
@@ -221,18 +254,9 @@ fn build(app: &AppHandle, sequence: u64) -> tauri::Result<WebviewWindow> {
 
 fn show(panel: &Panel, height: f64) -> Result<(), String> {
     let window = &panel.window;
-    let icon_position = panel.anchor.position.to_physical::<f64>(1.0);
-    let icon_size = panel.anchor.size.to_physical::<f64>(1.0);
-    let icon = Bounds::new(
-        icon_position.x,
-        icon_position.y,
-        icon_size.width,
-        icon_size.height,
-    );
-    let (x, y) = icon.center();
     let app = window.app_handle();
     let monitor = app
-        .monitor_from_point(x, y)
+        .monitor_from_point(panel.click.x, panel.click.y)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "could not locate the tray monitor".to_owned())?;
     let work = monitor.work_area();
@@ -248,7 +272,10 @@ fn show(panel: &Panel, height: f64) -> Result<(), String> {
         f64::from(monitor.size().width),
         f64::from(monitor.size().height),
     );
-    let (position, size) = place(icon, work, display, monitor.scale_factor(), height);
+    let (position, size) = match panel.anchor {
+        Anchor::Tray(icon) => place(icon, work, display, monitor.scale_factor(), height),
+        Anchor::Widget => place_at_click(panel.click, work, monitor.scale_factor(), height),
+    };
     window
         .set_position(position)
         .and_then(|()| window.set_size(size))
@@ -287,11 +314,17 @@ fn close(panel: &mut Option<Panel>) {
     }
 }
 
-fn dispatch(app: &AppHandle, action: Action) {
+fn dispatch(app: &AppHandle, action: Action, source: Option<PhysicalPosition<f64>>) {
     match action {
-        Action::Start => app.state::<TimerController>().send_command(TimerCommand::Start),
-        Action::Pause => app.state::<TimerController>().send_command(TimerCommand::Pause),
-        Action::Resume => app.state::<TimerController>().send_command(TimerCommand::Resume),
+        Action::Start => app
+            .state::<TimerController>()
+            .send_command(TimerCommand::Start),
+        Action::Pause => app
+            .state::<TimerController>()
+            .send_command(TimerCommand::Pause),
+        Action::Resume => app
+            .state::<TimerController>()
+            .send_command(TimerCommand::Resume),
         Action::Skip | Action::ResetRound => {
             let timer = app.state::<TimerController>();
             let state = timer.get_snapshot();
@@ -303,7 +336,7 @@ fn dispatch(app: &AppHandle, action: Action) {
                 }
             }
         }
-        Action::Show => crate::windows::request_show(app),
+        Action::Show => crate::windows::request_show(app, source),
         Action::Exit => app.exit(0),
         Action::Dismiss => {}
     }
@@ -318,6 +351,19 @@ struct Bounds {
 }
 
 impl Bounds {
+    fn tray_anchor(rect: Rect, click: PhysicalPosition<f64>) -> Self {
+        let position = rect.position.to_physical::<f64>(1.0);
+        let size = rect.size.to_physical::<f64>(1.0);
+        let icon = Self::new(position.x, position.y, size.width, size.height);
+        // Explorer may report the taskbar rectangle for an overflow icon.
+        if (icon.left..icon.right).contains(&click.x) && (icon.top..icon.bottom).contains(&click.y)
+        {
+            icon
+        } else {
+            Self::new(click.x, click.y, 0.0, 0.0)
+        }
+    }
+
     fn new(x: f64, y: f64, width: f64, height: f64) -> Self {
         Self {
             left: x,
@@ -342,6 +388,33 @@ impl Bounds {
             self.right - outer.right,
         ]
     }
+}
+
+fn place_at_click(
+    click: PhysicalPosition<f64>,
+    work: Bounds,
+    scale: f64,
+    height: f64,
+) -> (PhysicalPosition<i32>, PhysicalSize<u32>) {
+    let width = (WIDTH * scale).round().max(1.0).min(work.right - work.left);
+    let height = (height * scale).ceil().max(1.0).min(work.bottom - work.top);
+    let gap = (GAP * scale).round();
+    let x = if click.x + width <= work.right {
+        click.x
+    } else {
+        click.x - width
+    };
+    let y = if click.y + gap + height <= work.bottom {
+        click.y + gap
+    } else {
+        click.y - gap - height
+    };
+    let x = x.clamp(work.left, work.right - width);
+    let y = y.clamp(work.top, work.bottom - height);
+    (
+        (x.round() as i32, y.round() as i32).into(),
+        (width as u32, height as u32).into(),
+    )
 }
 
 fn place(
@@ -398,6 +471,35 @@ fn place(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn widget_popup_tracks_click_and_flips_at_edges_of_scaled_secondary_screen() {
+        let work = Bounds::new(-1800.0, -900.0, 1600.0, 800.0);
+        for (click, expected) in [
+            ((-1300.0, -700.0), (-1300, -688)),
+            ((-210.0, -110.0), (-588, -422)),
+        ] {
+            let (pos, size) = place_at_click(click.into(), work, 1.5, 200.0);
+            assert_eq!(pos, expected.into());
+            assert_eq!(size, (378, 300).into());
+        }
+    }
+
+    #[test]
+    fn tray_anchor_prefers_the_actual_overflow_click_to_a_stale_icon_rect() {
+        let rect = Rect {
+            position: PhysicalPosition::new(1840, 1048).into(),
+            size: PhysicalSize::new(24, 24).into(),
+        };
+        assert_eq!(
+            Bounds::tray_anchor(rect, (1850.0, 1050.0).into()).center(),
+            (1852.0, 1060.0)
+        );
+        assert_eq!(
+            Bounds::tray_anchor(rect, (-48.0, 688.0).into()).center(),
+            (-48.0, 688.0)
+        );
+    }
 
     #[test]
     fn panel_opens_inward_for_each_taskbar_edge() {

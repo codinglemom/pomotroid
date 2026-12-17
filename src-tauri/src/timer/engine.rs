@@ -149,7 +149,41 @@ fn run_loop(
             },
 
             // -----------------------------------------------------------------
-            Phase::Paused | Phase::Suspended => match cmd_rx.recv() {
+            Phase::Paused => match cmd_rx.recv() {
+                Ok(TimerCommand::Resume) => {
+                    let _ = event_tx.send(TimerEvent::Resumed { elapsed_secs });
+                    Transition::To(Phase::Running(RunningSegment {
+                        start: Instant::now(),
+                        elapsed_at_start: elapsed_secs,
+                        ticks: 0,
+                    }))
+                }
+                Ok(TimerCommand::Reset) => {
+                    elapsed_secs = 0;
+                    let _ = event_tx.send(TimerEvent::Reset);
+                    Transition::To(Phase::Idle)
+                }
+                Ok(TimerCommand::Skip) => {
+                    elapsed_secs = 0;
+                    let _ = event_tx.send(TimerEvent::Complete { skipped: true });
+                    Transition::To(Phase::Idle)
+                }
+                Ok(TimerCommand::Reconfigure { duration_secs: d }) => {
+                    total_secs = d;
+                    elapsed_secs = 0;
+                    Transition::To(Phase::Idle)
+                }
+                Ok(TimerCommand::Prime { duration_secs: d }) => {
+                    total_secs = d.max(elapsed_secs.saturating_add(1));
+                    Transition::Stay
+                }
+                Ok(TimerCommand::Shutdown) | Err(_) => Transition::Break,
+                // Ignore WakeResume / Suspend while explicitly paused by the user.
+                _ => Transition::Stay,
+            },
+
+            // -----------------------------------------------------------------
+            Phase::Suspended => match cmd_rx.recv() {
                 Ok(TimerCommand::Resume | TimerCommand::WakeResume) => {
                     let _ = event_tx.send(TimerEvent::Resumed { elapsed_secs });
                     Transition::To(Phase::Running(RunningSegment {
@@ -174,8 +208,6 @@ fn run_loop(
                     Transition::To(Phase::Idle)
                 }
                 Ok(TimerCommand::Prime { duration_secs: d }) => {
-                    // Clamp so a stale Prime never causes immediate completion
-                    // on the next Resume tick.
                     total_secs = d.max(elapsed_secs.saturating_add(1));
                     Transition::Stay
                 }
@@ -332,23 +364,41 @@ mod tests {
         let (handle, rx) = spawn(6, TICK);
         handle.send(TimerCommand::Start);
 
-        // Let 2 ticks fire, then pause.
-        std::thread::sleep(TICK * 2 + TICK / 2);
+        // Wait deterministically for 2 ticks before pausing.
+        let mut ticks_before_pause = 0;
+        loop {
+            match rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("expected timer ticks")
+            {
+                TimerEvent::Tick { elapsed_secs, .. } => {
+                    ticks_before_pause += 1;
+                    if elapsed_secs >= 2 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
         handle.send(TimerCommand::Pause);
 
-        // Collect events so far.
-        std::thread::sleep(TICK * 3); // no ticks should arrive during this gap
-        let events_before_resume = drain(&rx);
+        loop {
+            if matches!(
+                rx.recv_timeout(Duration::from_secs(2))
+                    .expect("expected Paused event"),
+                TimerEvent::Paused { .. }
+            ) {
+                break;
+            }
+        }
 
-        let paused = events_before_resume
-            .iter()
-            .filter(|e| matches!(e, TimerEvent::Paused { .. }))
-            .count();
-        let ticks_before_pause = events_before_resume
-            .iter()
-            .filter(|e| matches!(e, TimerEvent::Tick { .. }))
-            .count();
-        assert_eq!(paused, 1, "expected 1 Paused event");
+        // No ticks should arrive while paused.
+        std::thread::sleep(TICK * 3);
+        let during_pause = drain(&rx);
+        assert!(
+            !during_pause.iter().any(|e| matches!(e, TimerEvent::Tick { .. })),
+            "no ticks should fire while paused: {during_pause:?}"
+        );
         assert!(ticks_before_pause >= 2, "should have at least 2 ticks before pause");
 
         // Resume and let the rest complete.
@@ -459,6 +509,38 @@ mod tests {
         assert!(
             after.iter().any(|e| matches!(e, TimerEvent::Complete { .. })),
             "timer must complete after WakeResume"
+        );
+    }
+
+    #[test]
+    fn wake_resume_does_not_resume_user_paused_timer() {
+        let (handle, rx) = spawn(10, TICK);
+        handle.send(TimerCommand::Start);
+        loop {
+            if let TimerEvent::Tick { elapsed_secs: 1, .. } =
+                rx.recv_timeout(Duration::from_secs(2)).expect("expected first tick")
+            {
+                break;
+            }
+        }
+        handle.send(TimerCommand::Pause);
+        loop {
+            if matches!(
+                rx.recv_timeout(Duration::from_secs(2)).expect("expected Paused"),
+                TimerEvent::Paused { .. }
+            ) {
+                break;
+            }
+        }
+
+        // Simulate OS suspend/unlock cycle while user explicitly paused.
+        handle.send(TimerCommand::Suspend);
+        handle.send(TimerCommand::WakeResume);
+        std::thread::sleep(TICK * 3);
+        let events = drain(&rx);
+        assert!(
+            !events.iter().any(|e| matches!(e, TimerEvent::Resumed { .. } | TimerEvent::Tick { .. })),
+            "WakeResume must not unpause a user-paused timer: {events:?}"
         );
     }
 

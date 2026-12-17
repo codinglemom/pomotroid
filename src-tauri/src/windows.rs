@@ -4,8 +4,8 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use tauri::{
-    AppHandle, LogicalSize, Manager, PhysicalPosition, WebviewUrl, WebviewWindow,
-    WebviewWindowBuilder, Window, WindowEvent,
+    window::Monitor, AppHandle, LogicalSize, Manager, PhysicalPosition, PhysicalSize, WebviewUrl,
+    WebviewWindow, WebviewWindowBuilder, Window, WindowEvent,
 };
 
 use crate::{
@@ -15,7 +15,17 @@ use crate::{
     tray::TrayState,
 };
 
-const WIDGET_SIZE: LogicalSize<f64> = LogicalSize::new(196.0, 112.0);
+type ScreenPoint = PhysicalPosition<f64>;
+
+fn widget_size(style: &str, scale_percent: u32) -> LogicalSize<f64> {
+    match style {
+        "progress-ring" | "progress-pie" => {
+            let scale = f64::from(scale_percent) / 100.0;
+            LogicalSize::new(96.0 * scale, 36.0 * scale)
+        }
+        _ => LogicalSize::new(196.0, 112.0),
+    }
+}
 
 // The per-window acrylic accent does not follow the activation policy of the
 // Windows 11 transient system backdrop. Use the same material at either focus.
@@ -123,45 +133,56 @@ pub fn apply_material(
 pub struct WindowState {
     // Only blocking workers acquire this lock. The event loop must remain free
     // to service the native window operations those workers are waiting for.
-    lifecycle: Mutex<()>,
+    lifecycle: Mutex<Lifecycle>,
     background: AtomicBool,
     initializing: AtomicBool,
-    destroying: AtomicBool,
-    reopen_after_destroy: AtomicBool,
     widget_active: AtomicBool,
+    relocating: AtomicBool,
+    startup_handled: AtomicBool,
+}
+
+#[derive(Default)]
+struct Lifecycle {
+    destroying: bool,
+    // A pending show can come from a screen-specific action or an ordinary open.
+    deferred_show: Option<Option<ScreenPoint>>,
+    first_show_source: Option<ScreenPoint>,
 }
 
 impl Default for WindowState {
     fn default() -> Self {
         Self {
-            lifecycle: Mutex::new(()),
+            lifecycle: Mutex::new(Lifecycle::default()),
             background: AtomicBool::new(false),
             initializing: AtomicBool::new(true),
-            destroying: AtomicBool::new(false),
-            reopen_after_destroy: AtomicBool::new(false),
             widget_active: AtomicBool::new(false),
+            relocating: AtomicBool::new(false),
+            startup_handled: AtomicBool::new(false),
         }
     }
 }
 
 impl WindowState {
-    fn with_lifecycle<T>(&self, action: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-        let _guard = self.lifecycle.lock().map_err(|e| e.to_string())?;
-        action()
+    fn with_lifecycle<T>(
+        &self,
+        action: impl FnOnce(&mut Lifecycle) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut lifecycle = self.lifecycle.lock().map_err(|e| e.to_string())?;
+        action(&mut lifecycle)
     }
+}
 
-    fn defer_show_until_destroyed(&self) -> bool {
-        if self.destroying.load(Ordering::Acquire) {
-            self.reopen_after_destroy.store(true, Ordering::Release);
-            true
-        } else {
-            false
+impl Lifecycle {
+    fn defer_show_until_destroyed(&mut self, source: Option<ScreenPoint>) -> bool {
+        if self.destroying && (source.is_some() || self.deferred_show.is_none()) {
+            self.deferred_show = Some(source);
         }
+        self.destroying
     }
 
-    fn finish_destroy(&self) -> bool {
-        self.destroying.store(false, Ordering::Release);
-        self.reopen_after_destroy.swap(false, Ordering::AcqRel)
+    fn finish_destroy(&mut self) -> Option<Option<ScreenPoint>> {
+        self.destroying = false;
+        self.deferred_show.take()
     }
 }
 
@@ -181,45 +202,116 @@ fn tray_available(app: &AppHandle) -> bool {
 /// WebView2 creation from a Windows event handler can deadlock (WRY #583).
 fn queue_lifecycle(
     app: &AppHandle,
-    action: impl FnOnce(&AppHandle) -> Result<(), String> + Send + 'static,
+    action: impl FnOnce(&AppHandle, &mut Lifecycle) -> Result<(), String> + Send + 'static,
 ) {
     let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = handle.state::<WindowState>();
-        if let Err(e) = state.with_lifecycle(|| action(&handle)) {
+        if let Err(e) = state.with_lifecycle(|lifecycle| action(&handle, lifecycle)) {
             log::error!("[window] lifecycle action failed: {e}");
         }
     });
 }
 
-pub fn request_show(app: &AppHandle) {
-    queue_lifecycle(app, show_main);
+pub(crate) fn request_show(app: &AppHandle, source: Option<ScreenPoint>) {
+    queue_lifecycle(app, move |handle, lifecycle| {
+        show_main(handle, lifecycle, source)
+    });
 }
 
-pub fn toggle_from_tray(app: &AppHandle) {
-    queue_lifecycle(app, |handle| {
-        if handle.state::<WindowState>().defer_show_until_destroyed() {
+pub(crate) fn toggle_from_tray(app: &AppHandle, source: ScreenPoint) {
+    queue_lifecycle(app, move |handle, lifecycle| {
+        let source = Some(source);
+        if lifecycle.defer_show_until_destroyed(source) {
             return Ok(());
         }
         if handle.get_webview_window("widget").is_some() {
-            return show_main(handle);
+            return show_main(handle, lifecycle, source);
         }
         let visible = handle.get_webview_window("main").is_some_and(|window| {
             window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false)
         });
         if visible {
-            enter_background(handle)
+            enter_background(handle, lifecycle)
         } else {
-            show_main(handle)
+            show_main(handle, lifecycle, source)
         }
     });
+}
+
+/// Build and position the desktop widget window. Caller must hold the lifecycle lock.
+fn build_widget_window(
+    app: &AppHandle,
+    main: &WebviewWindow,
+    settings: &Settings,
+) -> Result<(), String> {
+    if app.get_webview_window("widget").is_some() {
+        return Ok(());
+    }
+    let fallback_monitor = main.current_monitor().map_err(|e| e.to_string())?;
+    let main_position = main.outer_position().map_err(|e| e.to_string())?;
+    let main_width = main.outer_size().map_err(|e| e.to_string())?.width;
+    let logical_size = widget_size(&settings.widget_style, settings.widget_scale);
+
+    let builder = WebviewWindowBuilder::new(app, "widget", WebviewUrl::default())
+        .title("小番茄")
+        .inner_size(logical_size.width, logical_size.height)
+        .visible(false)
+        .focused(false)
+        .decorations(false)
+        .shadow(false)
+        .resizable(false)
+        .always_on_top(true)
+        .skip_taskbar(true);
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder
+        .transparent(true)
+        .background_color(tauri::window::Color(0, 0, 0, 0));
+    let widget = builder.build().map_err(|e| e.to_string())?;
+
+    // Prefer the saved widget position if its monitor is still connected.
+    let saved_placement = settings
+        .widget_x
+        .zip(settings.widget_y)
+        .and_then(|(wx, wy)| {
+            let pos = PhysicalPosition::new(wx, wy);
+            app.available_monitors().ok()?.into_iter().find_map(|mon| {
+                let phys_size = logical_size.to_physical::<u32>(mon.scale_factor());
+                if overlaps_monitor(pos, phys_size, &mon) {
+                    Some((mon, pos, phys_size))
+                } else {
+                    None
+                }
+            })
+        });
+
+    if let Some((monitor, position, size)) = saved_placement {
+        if let Err(error) = place_widget(&widget, &monitor, position, size) {
+            discard_widget(app);
+            return Err(error);
+        }
+    } else if let Some(monitor) = fallback_monitor {
+        let size = logical_size.to_physical::<u32>(monitor.scale_factor());
+        let position = PhysicalPosition::new(
+            main_position
+                .x
+                .saturating_add_unsigned(main_width.saturating_sub(size.width)),
+            main_position.y,
+        );
+        // Apply physical coordinates while hidden to preserve logical size at mixed DPI.
+        if let Err(error) = place_widget(&widget, &monitor, position, size) {
+            discard_widget(app);
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 /// Create a dedicated WebView while preserving the main window's geometry and visibility.
 pub fn open_widget(main: &WebviewWindow) -> Result<(), String> {
     let app = main.app_handle();
     let state = app.state::<WindowState>();
-    state.with_lifecycle(|| {
+    state.with_lifecycle(|_| {
         if state.background.load(Ordering::Acquire) || state.initializing.load(Ordering::Acquire) {
             return Err("main window is unavailable".into());
         }
@@ -230,51 +322,43 @@ pub fn open_widget(main: &WebviewWindow) -> Result<(), String> {
         if !visible || main.is_minimized().map_err(|e| e.to_string())? {
             return Err("main window is not visible".into());
         }
-        let monitor = main.current_monitor().map_err(|e| e.to_string())?;
-        let main_position = main.outer_position().map_err(|e| e.to_string())?;
-        let main_width = main.outer_size().map_err(|e| e.to_string())?.width as i32;
+        let settings = load_settings(app)?;
+        build_widget_window(app, main, &settings)
+    })
+}
 
-        let builder = WebviewWindowBuilder::new(app, "widget", WebviewUrl::default())
-            .title("小番茄")
-            .inner_size(WIDGET_SIZE.width, WIDGET_SIZE.height)
-            .visible(false)
-            .focused(false)
-            .decorations(false)
-            .shadow(false)
-            .resizable(false)
-            .always_on_top(true)
-            .skip_taskbar(true);
-        #[cfg(not(target_os = "macos"))]
-        let builder = builder
-            .transparent(true)
-            .background_color(tauri::window::Color(0, 0, 0, 0));
-        let widget = builder.build().map_err(|e| e.to_string())?;
+fn place_widget(
+    widget: &WebviewWindow,
+    monitor: &Monitor,
+    preferred: PhysicalPosition<i32>,
+    size: PhysicalSize<u32>,
+) -> Result<(), String> {
+    let work = monitor.work_area();
+    let position = clamp_to_work_area(preferred, size, work.position, work.size);
+    widget
+        .set_position(position)
+        .and_then(|()| widget.set_size(size))
+        .map_err(|e| e.to_string())
+}
 
-        if let Some(monitor) = monitor {
-            let work_area = monitor.work_area();
-            let size = WIDGET_SIZE.to_physical::<u32>(monitor.scale_factor());
-            let x = work_area.position.x;
-            let y = work_area.position.y;
-            let position = PhysicalPosition::new(
-                (main_position.x + main_width - size.width as i32).clamp(
-                    x,
-                    x + work_area.size.width.saturating_sub(size.width) as i32,
-                ),
-                main_position.y.clamp(
-                    y,
-                    y + work_area.size.height.saturating_sub(size.height) as i32,
-                ),
-            );
-            // Apply physical coordinates while hidden to preserve logical size at mixed DPI.
-            if let Err(error) = widget
-                .set_position(position)
-                .and_then(|()| widget.set_size(size))
-            {
-                discard_widget(app);
-                return Err(error.to_string());
+/// Called from a settings worker after releasing the database lock.
+pub fn sync_widget_size(app: &AppHandle) -> Result<(), String> {
+    app.state::<WindowState>().with_lifecycle(|_| {
+        let Some(widget) = app.get_webview_window("widget") else {
+            return Ok(());
+        };
+        let settings = load_settings(app)?;
+        let size = widget_size(&settings.widget_style, settings.widget_scale);
+        if let Some(monitor) = widget.current_monitor().map_err(|e| e.to_string())? {
+            let size = size.to_physical(monitor.scale_factor());
+            if widget.inner_size().map_err(|e| e.to_string())? == size {
+                return Ok(());
             }
+            let position = widget.outer_position().map_err(|e| e.to_string())?;
+            place_widget(&widget, &monitor, position, size)
+        } else {
+            widget.set_size(size).map_err(|e| e.to_string())
         }
-        Ok(())
     })
 }
 
@@ -282,7 +366,7 @@ pub fn open_widget(main: &WebviewWindow) -> Result<(), String> {
 pub fn widget_ready(widget: &WebviewWindow) -> Result<(), String> {
     let app = widget.app_handle();
     let state = app.state::<WindowState>();
-    state.with_lifecycle(|| {
+    state.with_lifecycle(|_| {
         // Query the invoking window itself so an old ready request cannot open
         // or hide anything after the widget label has been reused.
         widget.inner_size().map_err(|e| e.to_string())?;
@@ -330,12 +414,22 @@ pub fn widget_ready(widget: &WebviewWindow) -> Result<(), String> {
     })
 }
 
-pub fn restore_main(widget: &WebviewWindow) -> Result<(), String> {
+pub fn restore_main(widget: &WebviewWindow, click_point: Option<[f64; 2]>) -> Result<(), String> {
     let app = widget.app_handle();
     let state = app.state::<WindowState>();
-    state.with_lifecycle(|| {
+    let source = click_point
+        .and_then(|[x, y]| {
+            let origin = widget.inner_position().ok()?;
+            let scale = widget.scale_factor().ok()?;
+            Some(ScreenPoint::new(
+                f64::from(origin.x) + x * scale,
+                f64::from(origin.y) + y * scale,
+            ))
+        })
+        .or_else(|| window_screen_point(widget));
+    state.with_lifecycle(|lifecycle| {
         if widget.inner_size().is_ok() {
-            show_main(app)?;
+            show_main(app, lifecycle, source)?;
         }
         Ok(())
     })
@@ -364,28 +458,262 @@ fn discard_widget(app: &AppHandle) {
     }
 }
 
+fn monitor_center(monitor: Monitor) -> ScreenPoint {
+    let position = monitor.position();
+    let size = monitor.size();
+    ScreenPoint::new(
+        f64::from(position.x) + f64::from(size.width) / 2.0,
+        f64::from(position.y) + f64::from(size.height) / 2.0,
+    )
+}
+
+pub(crate) fn window_screen_point(window: &WebviewWindow) -> Option<ScreenPoint> {
+    window.current_monitor().ok().flatten().map(monitor_center)
+}
+
+fn clamp_to_work_area(
+    preferred: PhysicalPosition<i32>,
+    size: PhysicalSize<u32>,
+    origin: PhysicalPosition<i32>,
+    available: PhysicalSize<u32>,
+) -> PhysicalPosition<i32> {
+    PhysicalPosition::new(
+        preferred.x.clamp(
+            origin.x,
+            origin
+                .x
+                .saturating_add_unsigned(available.width.saturating_sub(size.width)),
+        ),
+        preferred.y.clamp(
+            origin.y,
+            origin
+                .y
+                .saturating_add_unsigned(available.height.saturating_sub(size.height)),
+        ),
+    )
+}
+
+fn centered_in_work_area(monitor: &Monitor, size: PhysicalSize<u32>) -> PhysicalPosition<i32> {
+    let work = monitor.work_area();
+    PhysicalPosition::new(
+        work.position
+            .x
+            .saturating_add_unsigned(work.size.width.saturating_sub(size.width) / 2),
+        work.position
+            .y
+            .saturating_add_unsigned(work.size.height.saturating_sub(size.height) / 2),
+    )
+}
+
+fn overlaps_monitor(
+    position: PhysicalPosition<i32>,
+    size: PhysicalSize<u32>,
+    monitor: &Monitor,
+) -> bool {
+    let native = monitor.position();
+    let extent = monitor.size();
+    position.x < native.x.saturating_add_unsigned(extent.width)
+        && position.x.saturating_add_unsigned(size.width) > native.x
+        && position.y < native.y.saturating_add_unsigned(extent.height)
+        && position.y.saturating_add_unsigned(size.height) > native.y
+}
+
+fn main_destination(window: &WebviewWindow, source: ScreenPoint) -> tauri::Result<Option<Monitor>> {
+    let current = window.current_monitor()?;
+    let target = match window
+        .monitor_from_point(source.x, source.y)?
+        .or_else(|| current.clone())
+    {
+        Some(monitor) => Some(monitor),
+        None => window.primary_monitor()?,
+    };
+    let Some(target) = target else {
+        return Ok(None);
+    };
+    let already_there = current.is_some_and(|monitor| monitor.position() == target.position())
+        && (window.is_minimized()?
+            || overlaps_monitor(window.outer_position()?, window.outer_size()?, &target));
+    Ok((!already_there).then_some(target))
+}
+
+#[cfg(target_os = "windows")]
+fn position_minimized_main(window: &WebviewWindow, target: &Monitor) -> Result<(), String> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowPlacement, SetWindowPlacement, WINDOWPLACEMENT,
+    };
+
+    let hwnd = window.hwnd().map_err(|e| e.to_string())?;
+    let mut placement = WINDOWPLACEMENT {
+        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: hwnd is the window owned by this lifecycle and placement has the Win32 layout.
+    unsafe { GetWindowPlacement(hwnd, &mut placement) }.map_err(|e| e.to_string())?;
+    let normal = placement.rcNormalPosition;
+    let current_size = PhysicalSize::new(
+        normal.right.abs_diff(normal.left),
+        normal.bottom.abs_diff(normal.top),
+    );
+    let scale = window.scale_factor().map_err(|e| e.to_string())?;
+    let size = fit_to_work_area(current_size.to_logical::<f64>(scale), target);
+    let center = centered_in_work_area(target, size);
+    // The main window uses workspace coordinates for placement. Keep the
+    // minimized show command so Windows restores directly on the destination.
+    let work = target.work_area().position;
+    let screen = target.position();
+    let x = center.x - (work.x - screen.x);
+    let y = center.y - (work.y - screen.y);
+    placement.rcNormalPosition = RECT {
+        left: x,
+        top: y,
+        right: x.saturating_add_unsigned(size.width),
+        bottom: y.saturating_add_unsigned(size.height),
+    };
+    // SAFETY: same live HWND and properly initialized placement returned by Win32 above.
+    unsafe { SetWindowPlacement(hwnd, &placement) }.map_err(|e| e.to_string())
+}
+
+fn fit_to_work_area(size: LogicalSize<f64>, target: &Monitor) -> PhysicalSize<u32> {
+    let size = size.to_physical::<u32>(target.scale_factor());
+    let available = target.work_area().size;
+    PhysicalSize::new(
+        size.width.min(available.width),
+        size.height.min(available.height),
+    )
+}
+
+fn center_main(window: &WebviewWindow, target: &Monitor) -> Result<(), String> {
+    let outer = window.outer_size().map_err(|e| e.to_string())?;
+    let inner = window.inner_size().map_err(|e| e.to_string())?;
+    let scale = window.scale_factor().map_err(|e| e.to_string())?;
+    let insets = PhysicalSize::new(
+        outer.width.saturating_sub(inner.width),
+        outer.height.saturating_sub(inner.height),
+    )
+    .to_logical::<f64>(scale)
+    .to_physical::<u32>(target.scale_factor());
+    let outer = fit_to_work_area(outer.to_logical::<f64>(scale), target);
+    let size = PhysicalSize::new(
+        outer.width.saturating_sub(insets.width).max(1),
+        outer.height.saturating_sub(insets.height).max(1),
+    );
+    window
+        .set_position(centered_in_work_area(target, outer))
+        .and_then(|()| window.set_size(size))
+        .map_err(|e| e.to_string())
+}
+
+fn relocate_main(window: &WebviewWindow, target: &Monitor) -> Result<(), String> {
+    if window.is_minimized().map_err(|e| e.to_string())? {
+        #[cfg(target_os = "windows")]
+        return position_minimized_main(window, target);
+        #[cfg(not(target_os = "windows"))]
+        window.unminimize().map_err(|e| e.to_string())?;
+    }
+    if window.is_fullscreen().map_err(|e| e.to_string())? {
+        window.set_fullscreen(false).map_err(|e| e.to_string())?;
+    }
+    if window.is_maximized().map_err(|e| e.to_string())? {
+        window.unmaximize().map_err(|e| e.to_string())?;
+    }
+    center_main(window, target)
+}
+
+pub fn show_aux(window: &WebviewWindow, screen: Option<[f64; 2]>) -> Result<(), String> {
+    let target = match screen {
+        Some([x, y]) => main_destination(window, ScreenPoint::new(x, y)).map_err(|e| e.to_string())?,
+        None => None,
+    };
+    reveal_main(window, target).map(|_| ())
+}
+
+fn reveal_main(window: &WebviewWindow, target: Option<Monitor>) -> Result<bool, String> {
+    let (fullscreen, maximized) = if target.is_some() {
+        (
+            window.is_fullscreen().unwrap_or(false),
+            window.is_maximized().unwrap_or(false),
+        )
+    } else {
+        (false, false)
+    };
+    let moved = target.is_some_and(|target| match relocate_main(window, &target) {
+        Ok(()) => true,
+        Err(error) => {
+            log::warn!("[window] could not move main to the requested monitor: {error}");
+            false
+        }
+    });
+
+    window.show().map_err(|e| e.to_string())?;
+    window.unminimize().map_err(|e| e.to_string())?;
+    if maximized {
+        window.maximize().map_err(|e| e.to_string())?;
+    }
+    if fullscreen {
+        window.set_fullscreen(true).map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "windows")]
+    if !window.is_visible().map_err(|e| e.to_string())? {
+        return Err("main window could not be shown".into());
+    }
+    window.set_focus().map_err(|e| e.to_string())?;
+    Ok(moved)
+}
+
 /// Called only by a blocking worker holding the lifecycle lock. A newly built
 /// window stays hidden until its page applies its theme and calls
 /// window_set_visibility(true). No database lock spans any window operations.
-fn show_main(app: &AppHandle) -> Result<(), String> {
+fn show_main(
+    app: &AppHandle,
+    lifecycle: &mut Lifecycle,
+    source: Option<ScreenPoint>,
+) -> Result<(), String> {
     let state = app.state::<WindowState>();
-    if state.defer_show_until_destroyed() {
+    if lifecycle.defer_show_until_destroyed(source) {
         return Ok(());
     }
     if let Some(window) = app.get_webview_window("main") {
-        if !state.initializing.load(Ordering::Acquire) {
-            window.show().map_err(|e| e.to_string())?;
-            window.unminimize().map_err(|e| e.to_string())?;
-            #[cfg(target_os = "windows")]
-            if !window.is_visible().map_err(|e| e.to_string())? {
-                return Err("main window could not be shown".into());
+        if state.initializing.load(Ordering::Acquire) {
+            if source.is_some() {
+                lifecycle.first_show_source = source;
             }
-            window.set_focus().map_err(|e| e.to_string())?;
-            state.background.store(false, Ordering::Release);
-            state.widget_active.store(false, Ordering::Release);
-            destroy_widget(app)?;
+            return Ok(());
         }
-        return Ok(());
+        let pending_source = lifecycle.first_show_source.take();
+        let moved = if let Some(source) = source.or(pending_source) {
+            // Run the spatial changes and show in one event-loop turn. Native
+            // restore/unmaximize calls can touch visibility during a move.
+            let (tx, rx) = mpsc::sync_channel(1);
+            let window = window.clone();
+            state.relocating.store(true, Ordering::Release);
+            let result = app
+                .run_on_main_thread(move || {
+                    let target = main_destination(&window, source).unwrap_or_else(|error| {
+                        log::warn!("[window] could not locate main destination: {error}");
+                        None
+                    });
+                    let _ = tx.send(reveal_main(&window, target));
+                })
+                .map_err(|e| e.to_string())
+                .and_then(|()| rx.recv().map_err(|e| e.to_string()))
+                .and_then(|result| result);
+            state.relocating.store(false, Ordering::Release);
+            result?
+        } else {
+            reveal_main(&window, None)?
+        };
+        state.background.store(false, Ordering::Release);
+        state.widget_active.store(false, Ordering::Release);
+        if moved
+            && matches!(window.is_maximized(), Ok(false))
+            && matches!(window.is_fullscreen(), Ok(false))
+        {
+            if let Ok(size) = window.inner_size() {
+                save_main_size_and_position(app, size, window.outer_position().ok());
+            }
+        }
+        return destroy_widget(app);
     }
 
     let settings = load_settings(app)?;
@@ -404,6 +732,7 @@ fn show_main(app: &AppHandle) -> Result<(), String> {
         .build()
         .map_err(|e| e.to_string())?;
     configure_main(&window, &settings);
+    lifecycle.first_show_source = source;
     log::info!("[window] rebuilt main (waiting for theme)");
     Ok(())
 }
@@ -411,22 +740,39 @@ fn show_main(app: &AppHandle) -> Result<(), String> {
 /// Runs on a blocking worker, never the event loop.
 pub fn set_visibility(app: &AppHandle, visible: bool) -> Result<(), String> {
     let state = app.state::<WindowState>();
-    state.with_lifecycle(|| {
+    state.with_lifecycle(|lifecycle| {
         if visible {
             // The page has applied its theme and is ready to appear.
             state.initializing.store(false, Ordering::Release);
+            let is_initial_launch = !state.startup_handled.swap(true, Ordering::AcqRel);
+            if is_initial_launch {
+                if let Ok(settings) = load_settings(app) {
+                    if settings.start_mode == "tray" && tray_available(app) {
+                        return enter_background(app, lifecycle);
+                    }
+                    let widget_supported = settings.widget_style != "clock"
+                        || settings.timer_style != settings::TimerStyle::Hourglass;
+                    if settings.start_mode == "widget" && widget_supported {
+                        if let Some(main) = app.get_webview_window("main") {
+                            if build_widget_window(app, &main, &settings).is_ok() {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
             if state.widget_active.load(Ordering::Acquire) {
                 Ok(())
             } else {
-                show_main(app)
+                show_main(app, lifecycle, None)
             }
         } else {
             load_settings(app).and_then(|settings| {
                 if settings.min_to_tray && tray_available(app) {
-                    enter_background(app)
+                    enter_background(app, lifecycle)
                 } else if let Some(window) = app.get_webview_window("main") {
                     if state.widget_active.load(Ordering::Acquire) {
-                        show_main(app)?;
+                        show_main(app, lifecycle, None)?;
                     } else {
                         destroy_widget(app)?;
                     }
@@ -439,23 +785,22 @@ pub fn set_visibility(app: &AppHandle, visible: bool) -> Result<(), String> {
     })
 }
 
-fn enter_background(app: &AppHandle) -> Result<(), String> {
+fn enter_background(app: &AppHandle, lifecycle: &mut Lifecycle) -> Result<(), String> {
     if !tray_available(app) {
         return Err("system tray is unavailable".into());
     }
     let state = app.state::<WindowState>();
     // Repeated close/minimize requests must not overwrite an in-flight main
     // destruction after Tauri has already removed its old window handle.
-    if state.destroying.load(Ordering::Acquire) {
+    if lifecycle.destroying {
         return Ok(());
     }
     // Set this BEFORE destroying the last window. Explicit app.exit still wins.
     state.background.store(true, Ordering::Release);
     state.initializing.store(true, Ordering::Release);
     state.widget_active.store(false, Ordering::Release);
-    state
-        .destroying
-        .store(app.get_webview_window("main").is_some(), Ordering::Release);
+    lifecycle.destroying = app.get_webview_window("main").is_some();
+    lifecycle.first_show_source = None;
     let mut failure = destroy_widget(app).err();
     for (label, window) in app.webview_windows() {
         if label == "widget" {
@@ -563,21 +908,33 @@ pub fn configure_main(window: &WebviewWindow, settings: &Settings) {
         settings.window_width,
         settings.window_height,
     ) {
+        let position = PhysicalPosition::new(wx, wy);
+        let size = PhysicalSize::new(ww, wh);
         let on_screen = app
             .available_monitors()
             .unwrap_or_default()
-            .into_iter()
-            .any(|monitor| {
-                let pos = monitor.position();
-                let size = monitor.size();
-                (wx as i64) < pos.x as i64 + size.width as i64
-                    && wx as i64 + ww as i64 > pos.x as i64
-                    && (wy as i64) < pos.y as i64 + size.height as i64
-                    && wy as i64 + wh as i64 > pos.y as i64
-            });
+            .iter()
+            .any(|monitor| overlaps_monitor(position, size, monitor));
         if on_screen {
-            let _ = window.set_position(tauri::PhysicalPosition::new(wx, wy));
-            let _ = window.set_size(tauri::PhysicalSize::new(ww, wh));
+            let _ = window.set_position(position);
+            let _ = window.set_size(size);
+        }
+    }
+}
+
+fn save_main_size_and_position(
+    app: &AppHandle,
+    size: PhysicalSize<u32>,
+    position: Option<PhysicalPosition<i32>>,
+) {
+    if let Some(db) = app.try_state::<DbState>() {
+        if let Ok(conn) = db.lock() {
+            let _ = settings::save_setting(&conn, "window_width", &size.width.to_string());
+            let _ = settings::save_setting(&conn, "window_height", &size.height.to_string());
+            if let Some(pos) = position {
+                let _ = settings::save_setting(&conn, "window_x", &pos.x.to_string());
+                let _ = settings::save_setting(&conn, "window_y", &pos.y.to_string());
+            }
         }
     }
 }
@@ -593,22 +950,34 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
             WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
                 let widget = window.clone();
-                queue_lifecycle(app, move |app| {
+                let source = widget.current_monitor().ok().flatten().map(monitor_center);
+                queue_lifecycle(app, move |app, lifecycle| {
                     if widget.inner_size().is_ok() {
-                        show_main(app)?;
+                        show_main(app, lifecycle, source)?;
                     }
                     Ok(())
                 });
             }
+            WindowEvent::Moved(pos) => {
+                if !state.widget_active.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Some(db) = app.try_state::<DbState>() {
+                    if let Ok(conn) = db.lock() {
+                        let _ = settings::save_setting(&conn, "widget_x", &pos.x.to_string());
+                        let _ = settings::save_setting(&conn, "widget_y", &pos.y.to_string());
+                    }
+                }
+            }
             WindowEvent::Destroyed => {
-                queue_lifecycle(app, |app| {
+                queue_lifecycle(app, |app, lifecycle| {
                     if app
                         .state::<WindowState>()
                         .widget_active
                         .load(Ordering::Acquire)
                         && app.get_webview_window("widget").is_none()
                     {
-                        show_main(app)?;
+                        show_main(app, lifecycle, None)?;
                     }
                     Ok(())
                 });
@@ -625,7 +994,7 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
             // Never take the lifecycle lock in a callback: the worker holding
             // it may be waiting for this event loop. Serialize completion with
             // show requests so none can miss the deferred reopen flag.
-            queue_lifecycle(app, |app| {
+            queue_lifecycle(app, |app, lifecycle| {
                 // Fence runtime/manager cleanup of the old "main" label before
                 // allowing a worker to attach its replacement. This callback
                 // only acknowledges the fence; it does no lifecycle work.
@@ -635,8 +1004,8 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
                 })
                 .map_err(|e| e.to_string())?;
                 rx.recv().map_err(|e| e.to_string())?;
-                if app.state::<WindowState>().finish_destroy() {
-                    show_main(app)?;
+                if let Some(source) = lifecycle.finish_destroy() {
+                    show_main(app, lifecycle, source)?;
                 }
                 Ok(())
             });
@@ -658,6 +1027,7 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
             if state.background.load(Ordering::Acquire)
                 || state.initializing.load(Ordering::Acquire)
                 || state.widget_active.load(Ordering::Acquire)
+                || state.relocating.load(Ordering::Acquire)
                 || window.is_minimized().unwrap_or(false)
             {
                 return;
@@ -673,6 +1043,7 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
             if state.background.load(Ordering::Acquire)
                 || state.initializing.load(Ordering::Acquire)
                 || state.widget_active.load(Ordering::Acquire)
+                || state.relocating.load(Ordering::Acquire)
             {
                 return;
             }
@@ -686,18 +1057,7 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
             }
             // Fetch position before taking the DB lock: outer_position can
             // block on the event loop when requested from another thread.
-            let position = window.outer_position().ok();
-            if let Some(db) = app.try_state::<DbState>() {
-                if let Ok(conn) = db.lock() {
-                    let _ = settings::save_setting(&conn, "window_width", &size.width.to_string());
-                    let _ =
-                        settings::save_setting(&conn, "window_height", &size.height.to_string());
-                    if let Some(pos) = position {
-                        let _ = settings::save_setting(&conn, "window_x", &pos.x.to_string());
-                        let _ = settings::save_setting(&conn, "window_y", &pos.y.to_string());
-                    }
-                }
-            }
+            save_main_size_and_position(app, *size, window.outer_position().ok());
         }
         _ => {}
     }
@@ -716,7 +1076,7 @@ pub fn prevent_exit(app: &AppHandle, code: Option<i32>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{should_prevent_exit, WindowState};
+    use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
 
@@ -737,7 +1097,7 @@ mod tests {
             workers.push(std::thread::spawn(move || {
                 start.wait();
                 state
-                    .with_lifecycle(|| {
+                    .with_lifecycle(|_| {
                         if !exists.load(Ordering::Acquire) {
                             builds.fetch_add(1, Ordering::AcqRel);
                             std::thread::yield_now();
@@ -758,7 +1118,7 @@ mod tests {
     fn concurrent_show_and_destroy_completion_never_lose_reopen() {
         for _ in 0..32 {
             let state = Arc::new(WindowState::default());
-            state.destroying.store(true, Ordering::Release);
+            state.lifecycle.lock().unwrap().destroying = true;
             let reopens = Arc::new(AtomicUsize::new(0));
             let start = Arc::new(Barrier::new(2));
             let mut workers = Vec::new();
@@ -768,11 +1128,11 @@ mod tests {
                 workers.push(std::thread::spawn(move || {
                     start.wait();
                     state
-                        .with_lifecycle(|| {
+                        .with_lifecycle(|lifecycle| {
                             let reopen = if complete_destroy {
-                                state.finish_destroy()
+                                lifecycle.finish_destroy().is_some()
                             } else {
-                                !state.defer_show_until_destroyed()
+                                !lifecycle.defer_show_until_destroyed(None)
                             };
                             if reopen {
                                 reopens.fetch_add(1, Ordering::AcqRel);
@@ -786,21 +1146,48 @@ mod tests {
                 worker.join().unwrap();
             }
             assert_eq!(reopens.load(Ordering::Acquire), 1);
-            assert!(!state.destroying.load(Ordering::Acquire));
-            assert!(!state.reopen_after_destroy.load(Ordering::Acquire));
+            let lifecycle = state.lifecycle.lock().unwrap();
+            assert!(!lifecycle.destroying);
+            assert!(lifecycle.deferred_show.is_none());
         }
     }
 
     #[test]
     fn show_during_destruction_is_replayed_once_after_destroyed() {
-        let state = WindowState::default();
-        assert!(!state.defer_show_until_destroyed());
-        state.destroying.store(true, Ordering::Release);
-        assert!(state.defer_show_until_destroyed());
-        assert!(state.defer_show_until_destroyed());
-        assert!(state.finish_destroy());
-        assert!(!state.finish_destroy());
-        assert!(!state.defer_show_until_destroyed());
+        let mut lifecycle = Lifecycle::default();
+        let left = ScreenPoint::new(-900.0, 200.0);
+        let right = ScreenPoint::new(2600.0, 450.0);
+        assert!(!lifecycle.defer_show_until_destroyed(None));
+        lifecycle.destroying = true;
+        assert!(lifecycle.defer_show_until_destroyed(Some(left)));
+        assert!(lifecycle.defer_show_until_destroyed(Some(right)));
+        assert!(lifecycle.defer_show_until_destroyed(None));
+        assert_eq!(lifecycle.finish_destroy(), Some(Some(right)));
+        assert_eq!(lifecycle.finish_destroy(), None);
+        assert!(!lifecycle.defer_show_until_destroyed(None));
+    }
+
+    #[test]
+    fn widget_style_sizes_scale_with_the_destination_monitor() {
+        assert_eq!(
+            widget_size("clock", 200).to_physical::<u32>(1.5),
+            (294, 168).into()
+        );
+        for style in ["progress-ring", "progress-pie"] {
+            assert_eq!(widget_size(style, 150), LogicalSize::new(144.0, 54.0));
+            assert_eq!(widget_size(style, 200).to_physical::<u32>(1.5), (288, 108).into());
+        }
+    }
+
+    #[test]
+    fn widget_expansion_stays_inside_the_negative_origin_work_area() {
+        let position = clamp_to_work_area(
+            (-144, -54).into(),
+            (294, 168).into(),
+            (-1920, -1100).into(),
+            (1920, 1100).into(),
+        );
+        assert_eq!(position, (-294, -168).into());
     }
 
     #[test]

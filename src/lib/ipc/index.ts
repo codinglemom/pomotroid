@@ -3,7 +3,7 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import { open as dialogOpen } from '@tauri-apps/plugin-dialog';
+import { open as dialogOpen, save as dialogSave } from '@tauri-apps/plugin-dialog';
 import type {
   TimerState,
   Settings,
@@ -13,10 +13,13 @@ import type {
   CustomAudioInfo,
   DetailedStats,
   HeatmapStats,
+  DailyReview,
+  WeeklyReview,
   UpdateInfo,
   WalletSummary,
   WalletIncomeHistory,
   WalletLedgerPage,
+  ExportSummary,
 } from '$lib/types';
 
 // --- Timer commands ---
@@ -53,7 +56,12 @@ export const setWindowVisibility = (visible: boolean) =>
   invoke<void>('window_set_visibility', { visible });
 export const openDesktopWidget = () => invoke<void>('window_open_widget');
 export const desktopWidgetReady = () => invoke<void>('window_widget_ready');
-export const restoreMainWindow = () => invoke<void>('window_restore_main');
+export const openWidgetMenu = (clickPoint: [number, number]) =>
+  invoke<void>('widget_open_menu', { clickPoint });
+export const showAuxWindow = (label: string, screen: [number, number] | null) =>
+  invoke<void>('window_show_aux', { label, screen });
+export const restoreMainWindow = (clickPoint?: [number, number]) =>
+  invoke<void>('window_restore_main', { clickPoint });
 
 export type TrayPanelAction =
   | 'start'
@@ -107,9 +115,29 @@ export const getLogDir = () => invoke<string>('get_log_dir');
 /** Return the compile-time build version string (e.g. `1.0.0-dev.80+20b2d87`). */
 export const appVersion = () => invoke<string>('app_version');
 
-// --- Sessions commands ---
+// --- Sessions & Data commands ---
 
 export const clearSessionHistory = () => invoke<void>('sessions_clear');
+export const dataExportJson = (destPath: string) =>
+  invoke<ExportSummary>('data_export_json', { destPath });
+export const dataBackupDb = (destPath: string) => invoke<void>('data_backup_db', { destPath });
+
+export const openExportJsonDialog = (defaultName: string): Promise<string | null> =>
+  dialogSave({
+    defaultPath: defaultName,
+    filters: [{ name: 'JSON', extensions: ['json'] }],
+  }) as Promise<string | null>;
+
+export const openBackupDbDialog = (defaultName: string): Promise<string | null> =>
+  dialogSave({
+    defaultPath: defaultName,
+    filters: [{ name: 'SQLite Database', extensions: ['db'] }],
+  }) as Promise<string | null>;
+
+// --- Autostart commands ---
+
+export const autostartGet = () => invoke<boolean>('autostart_get');
+export const autostartSet = (enabled: boolean) => invoke<boolean>('autostart_set', { enabled });
 
 // --- Stats commands ---
 
@@ -118,6 +146,14 @@ export const statsGetDetailed = () => invoke<DetailedStats>('stats_get_detailed'
 
 /** Heatmap entries + lifetime totals (All Time tab). */
 export const statsGetHeatmap = () => invoke<HeatmapStats>('stats_get_heatmap');
+
+/** Daily review summary and rhythm analytics for a local date (defaults to today). */
+export const statsGetDailyReview = (date?: string) =>
+  invoke<DailyReview>('stats_get_daily_review', { date: date ?? null });
+
+/** Weekly review summary (Mon-Sun) for a week offset (0 = current week, -1 = last week). */
+export const statsGetWeeklyReview = (weekOffset = 0) =>
+  invoke<WeeklyReview>('stats_get_weekly_review', { weekOffset });
 
 // --- Reward wallet commands ---
 
@@ -130,6 +166,9 @@ export const walletSetRate = (rateMinorPerHour: number) =>
   invoke<void>('wallet_set_rate', { rateMinorPerHour });
 export const walletSpend = (amountMinor: number, note: string, requestId: string) =>
   invoke<void>('wallet_spend', { amountMinor, note, requestId });
+export const walletUpdateExpenseNote = (id: number, note: string) =>
+  invoke<void>('wallet_update_expense_note', { id, note });
+export const walletDeleteExpense = (id: number) => invoke<void>('wallet_delete_expense', { id });
 export const onWalletChanged = (cb: () => void): Promise<UnlistenFn> =>
   listen<void>('wallet:changed', () => cb());
 export const onWalletError = (cb: () => void): Promise<UnlistenFn> =>

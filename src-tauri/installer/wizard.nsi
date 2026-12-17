@@ -184,6 +184,7 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 ; 4. Custom page to ask user if he wants to reinstall/uninstall
 ;    only if a previous installation was detected
 Var ReinstallPageCheck
+Var ExistingInstallDir
 Page custom PageReinstall PageLeaveReinstall
 Function PageReinstall
   ; Uninstall previous WiX installation if exists.
@@ -238,13 +239,26 @@ Function PageReinstall
   ${If} $R0 = 0
     StrCpy $R1 "$(alreadyInstalledLong)"
     StrCpy $R2 "$(addOrReinstall)"
+    ${If} $ExistingInstallDir != ""
+    ${AndIf} $WixMode <> 1
+      StrCpy $R2 "$(TomatoRepairInPlace)"
+    ${EndIf}
     StrCpy $R3 "$(uninstallApp)"
     !insertmacro MUI_HEADER_TEXT "$(alreadyInstalled)" "$(chooseMaintenanceOption)"
   ; Upgrading
   ${ElseIf} $R0 = 1
+    ; Prefer updating the existing binaries in place on a manual NSIS upgrade.
+    ${If} $ReinstallPageCheck == ""
+    ${AndIf} $WixMode <> 1
+      StrCpy $ReinstallPageCheck 2
+    ${EndIf}
     StrCpy $R1 "$(olderOrUnknownVersionInstalled)"
     StrCpy $R2 "$(uninstallBeforeInstalling)"
     StrCpy $R3 "$(dontUninstall)"
+    ${If} $ExistingInstallDir != ""
+    ${AndIf} $WixMode <> 1
+      StrCpy $R3 "$(TomatoUpdateInPlace)"
+    ${EndIf}
     !insertmacro MUI_HEADER_TEXT "$(alreadyInstalled)" "$(choowHowToInstall)"
   ; Downgrading
   ${ElseIf} $R0 = -1
@@ -275,6 +289,11 @@ Function PageReinstall
 
     ${NSD_CreateLabel} 0 0 100% 24u $R1
     Pop $R1
+    ${If} $ExistingInstallDir != ""
+      ${NSD_CreateText} 0 26u 100% 14u "$ExistingInstallDir"
+      Pop $R1
+      SendMessage $R1 ${EM_SETREADONLY} 1 0
+    ${EndIf}
 
     ${NSD_CreateRadioButton} 30u 50u -30u 8u $R2
     Pop $R2
@@ -297,7 +316,11 @@ Function PageReinstall
       SendMessage $R3 ${BM_SETCHECK} ${BST_CHECKED} 0
     ${EndIf}
 
-    ${NSD_SetFocus} $R2
+    ${If} $ReinstallPageCheck = 2
+      ${NSD_SetFocus} $R3
+    ${Else}
+      ${NSD_SetFocus} $R2
+    ${EndIf}
     nsDialogs::Show
   ${EndIf}
 FunctionEnd
@@ -319,6 +342,11 @@ Function PageLeaveReinstall
 
   ; In update mode, always proceeds without uninstalling
   ${If} $UpdateMode = 1
+    Goto reinst_done
+  ${EndIf}
+  ; A passive same-version reinstall or upgrade has no maintenance radio buttons.
+  ${If} $PassiveMode = 1
+  ${AndIf} $R0 <> -1
     Goto reinst_done
   ${EndIf}
 
@@ -354,7 +382,7 @@ Function PageLeaveReinstall
       ReadRegStr $R1 HKLM "$R6" "UninstallString"
       ExecWait '$R1' $0
     ${Else}
-      ReadRegStr $4 SHCTX "${MANUPRODUCTKEY}" ""
+      Call ReadPreviousInstallLocation
       ReadRegStr $R1 SHCTX "${UNINSTKEY}" "UninstallString"
       ${IfThen} $UpdateMode = 1 ${|} StrCpy $R1 "$R1 /UPDATE" ${|} ; append /UPDATE
       ${IfThen} $PassiveMode = 1 ${|} StrCpy $R1 "$R1 /P" ${|} ; append /P
@@ -387,7 +415,7 @@ Function PageLeaveReinstall
 FunctionEnd
 
 ; 5. Choose install directory page
-!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
+!define MUI_PAGE_CUSTOMFUNCTION_PRE DirectoryPagePre
 !define MUI_PAGE_HEADER_TEXT "$(TomatoDirectoryTitle)"
 !define MUI_PAGE_HEADER_SUBTEXT "$(TomatoDirectorySubtitle)"
 !define MUI_DIRECTORYPAGE_TEXT_TOP "$(TomatoDirectoryBody)"
@@ -490,6 +518,10 @@ LangString TomatoDirectoryLabel ${LANG_SIMPCHINESE} "程序文件夹"
 LangString TomatoDirectoryLabel ${LANG_ENGLISH} "Program folder"
 LangString TomatoDirectoryBody ${LANG_SIMPCHINESE} "小番茄将安装到下方文件夹。点击“浏览”可以更改位置。"
 LangString TomatoDirectoryBody ${LANG_ENGLISH} "The app will be installed in the folder below. Select Browse to choose another location."
+LangString TomatoUpdateInPlace ${LANG_SIMPCHINESE} "在原位置更新，保留个人数据"
+LangString TomatoUpdateInPlace ${LANG_ENGLISH} "Update in the existing folder and keep my data"
+LangString TomatoRepairInPlace ${LANG_SIMPCHINESE} "修复当前安装，保留个人数据"
+LangString TomatoRepairInPlace ${LANG_ENGLISH} "Repair the existing installation and keep my data"
 {{#each language_files}}
   !include "{{this}}"
 {{/each}}
@@ -937,9 +969,55 @@ Section Uninstall
 SectionEnd
 
 Function RestorePreviousInstallLocation
-  ReadRegStr $4 SHCTX "${MANUPRODUCTKEY}" ""
-  StrCmp $4 "" +2 0
+  Call ReadPreviousInstallLocation
+  ${If} $4 != ""
     StrCpy $INSTDIR $4
+    ${If} ${FileExists} "$4\${MAINBINARYNAME}.exe"
+      StrCpy $ExistingInstallDir $4
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
+Function DirectoryPagePre
+  ${If} $ExistingInstallDir != ""
+  ${AndIf} $INSTDIR == $ExistingInstallDir
+    Abort
+  ${EndIf}
+  Call SkipIfPassive
+FunctionEnd
+
+; InstallLocation in older uninstall entries can be surrounded by quotes.
+Function ReadPreviousInstallLocation
+  ReadRegStr $4 SHCTX "${MANUPRODUCTKEY}" ""
+  ${If} $4 != ""
+  ${AndIf} ${FileExists} "$4\${MAINBINARYNAME}.exe"
+    Return
+  ${EndIf}
+  ReadRegStr $4 SHCTX "${UNINSTKEY}" "InstallLocation"
+  ${If} $4 == ""
+    ; Older NSIS records may contain only a quoted path to uninstall.exe.
+    ReadRegStr $4 SHCTX "${UNINSTKEY}" "UninstallString"
+    Call UnquotePreviousPath
+    ${GetFileName} "$4" $5
+    ${If} $5 == "uninstall.exe"
+      ${GetParent} "$4" $4
+    ${Else}
+      ; A normal uninstall may keep the user's previous directory preference.
+      ReadRegStr $4 SHCTX "${MANUPRODUCTKEY}" ""
+    ${EndIf}
+  ${EndIf}
+  Call UnquotePreviousPath
+FunctionEnd
+
+Function UnquotePreviousPath
+  StrCpy $5 $4 1
+  ${If} $5 == '"'
+    StrCpy $4 $4 "" 1
+    StrCpy $5 $4 1 -1
+    ${If} $5 == '"'
+      StrCpy $4 $4 -1
+    ${EndIf}
+  ${EndIf}
 FunctionEnd
 
 Function Skip

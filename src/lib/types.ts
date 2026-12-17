@@ -17,6 +17,8 @@ export interface TimerState {
 }
 
 export type TimerStyle = 'ring' | 'flip' | 'nixie' | 'hourglass';
+export type WidgetStyle = 'clock' | 'progress-ring' | 'progress-pie';
+export type StartMode = 'normal' | 'tray' | 'widget';
 
 /** Mirrors Rust `Settings` struct returned by `settings_get`. */
 export interface Settings {
@@ -49,6 +51,9 @@ export interface Settings {
   acrylic_transparency: number; // integer 0–100
   dial_countdown: boolean;
   timer_style: TimerStyle;
+  widget_style: WidgetStyle;
+  widget_scale: number;
+  start_mode: StartMode;
   language: string; // 'auto' | 'en' | 'es' | 'fr' | 'de' | 'ja'
   verbose_logging: boolean;
   check_for_updates: boolean;
@@ -162,4 +167,86 @@ export interface WalletLedgerEntry {
 export interface WalletLedgerPage {
   entries: WalletLedgerEntry[];
   has_more: boolean;
+}
+
+export interface ExportSummary {
+  sessions_count: number;
+  ledger_count: number;
+}
+
+// ---------------------------------------------------------------------------
+// Review analytics types — mirror Rust structs in db/review.rs
+// ---------------------------------------------------------------------------
+
+export interface TimeBucket {
+  focus_secs: number;
+  rounds: number;
+}
+
+export interface TimeBuckets {
+  morning: TimeBucket;
+  afternoon: TimeBucket;
+  evening: TimeBucket;
+  late_night: TimeBucket;
+}
+
+export interface PeakWindow {
+  start_hour: number;
+  end_hour: number;
+  focus_secs: number;
+  rounds: number;
+}
+
+export interface DailyReview {
+  date: string;
+  is_today: boolean;
+  completed_rounds: number;
+  started_rounds: number;
+  interrupted_rounds: number;
+  focus_secs: number;
+  completion_rate: number | null;
+  income_minor: number;
+  expense_minor: number;
+  first_start_time: string | null;
+  last_end_time: string | null;
+  longest_chain_rounds: number;
+  peak_window: PeakWindow | null;
+  time_buckets: TimeBuckets;
+  prev_day_focus_secs: number;
+  prev_day_rounds: number;
+  baseline_7d_avg_focus_secs: number;
+  by_hour_secs: number[];
+  by_hour_rounds: number[];
+}
+
+export interface WeeklyReviewDay {
+  date: string;
+  rounds: number;
+  focus_secs: number;
+  income_minor: number;
+  completion_rate: number | null;
+}
+
+export interface WeeklyReview {
+  week_label: string;
+  start_date: string;
+  end_date: string;
+  is_current_week: boolean;
+  completed_rounds: number;
+  started_rounds: number;
+  interrupted_rounds: number;
+  focus_secs: number;
+  active_days: number;
+  avg_active_day_focus_secs: number;
+  completion_rate: number | null;
+  income_minor: number;
+  expense_minor: number;
+  net_minor: number;
+  prev_week_focus_secs: number;
+  prev_week_rounds: number;
+  prev_week_income_minor: number;
+  days: WeeklyReviewDay[];
+  best_day: WeeklyReviewDay | null;
+  peak_window: PeakWindow | null;
+  time_buckets: TimeBuckets;
 }

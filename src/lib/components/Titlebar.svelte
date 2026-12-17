@@ -15,7 +15,8 @@
   let pinError = $state(false);
   let openingWidget = $state(false);
   let widgetOpenFailed = $state(false);
-  const supportsWidget = $derived($settings.timer_style !== 'hourglass');
+  const progressWidget = $derived($settings.widget_style !== 'clock');
+  const supportsWidget = $derived(progressWidget || $settings.timer_style !== 'hourglass');
 
   async function openWidget() {
     if (openingWidget) return;
@@ -201,11 +202,17 @@
 
 {#snippet widgetBtn()}
   {#if supportsWidget}
-    <Tooltip text={m.widget_open()}>
+    <Tooltip
+      text={progressWidget ? `${m.widget_open()}. ${m.widget_progress_hint()}` : m.widget_open()}
+    >
       <button
         class="btn-icon widget"
         onclick={openWidget}
+        onkeydown={(event) => {
+          if (event.key === ' ' || event.key === 'Enter') event.stopPropagation();
+        }}
         aria-label={m.widget_open()}
+        aria-describedby={progressWidget ? 'widget-open-hint' : undefined}
         aria-disabled={openingWidget}
       >
         <svg
@@ -224,6 +231,9 @@
         </svg>
       </button>
     </Tooltip>
+    {#if progressWidget}<span class="sr-only" id="widget-open-hint">
+        {m.widget_progress_hint()}
+      </span>{/if}
     {#if widgetOpenFailed}<span class="widget-error" role="status">
         {m.widget_open_failed()}
       </span>{/if}

@@ -1,7 +1,9 @@
 pub mod audio;
+pub mod autostart;
 pub mod commands;
 pub mod db;
 pub mod notifications;
+pub mod power;
 pub mod settings;
 pub mod shortcuts;
 pub mod themes;
@@ -18,21 +20,24 @@ use tauri_plugin_log::{Builder as LogBuilder, RotationStrategy, Target, TargetKi
 
 use commands::{
     accessibility_trusted,
+    autostart_get,
+    autostart_set,
     tray_supported,
     app_version,
     check_update,
     install_update,
     audio_clear_custom, audio_get_custom_info, audio_preview, audio_set_custom, audio_set_preset,
+    data_backup_db, data_export_json,
     get_log_dir, open_log_dir,
     notification_show, notification_set_locale, notification_test,
     settings_get, settings_reset_defaults, settings_set,
     shortcuts_reload,
     sessions_clear,
-    wallet_get_summary, wallet_get_income_history, wallet_get_ledger, wallet_set_rate, wallet_spend,
-    stats_get_detailed, stats_get_heatmap,
+    wallet_delete_expense, wallet_get_summary, wallet_get_income_history, wallet_get_ledger, wallet_set_rate, wallet_spend, wallet_update_expense_note,
+    stats_get_daily_review, stats_get_detailed, stats_get_heatmap, stats_get_weekly_review,
     themes_list,
     timer_get_state, timer_reset, timer_restart_round, timer_skip, timer_toggle,
-    window_apply_material, window_open_widget, window_restore_main, window_set_visibility,
+    window_apply_material, window_open_widget, window_restore_main, window_set_visibility, window_show_aux,
     window_widget_ready,
 };
 
@@ -138,6 +143,7 @@ pub fn run() {
                 db.clone(),
             );
             app.manage(timer);
+            power::start(app.handle());
 
             // Create initial tray icon if tray_icon_enabled is on, or if an
             // existing user has min_to_tray enabled (backwards compatibility).
@@ -207,22 +213,33 @@ pub fn run() {
             settings_reset_defaults,
             // Themes
             themes_list,
-            // Sessions
+            // Sessions & Data
             sessions_clear,
+            data_export_json,
+            data_backup_db,
+            autostart_get,
+            autostart_set,
             wallet_get_summary,
             wallet_get_income_history,
             wallet_get_ledger,
             wallet_set_rate,
             wallet_spend,
+            wallet_update_expense_note,
+            wallet_delete_expense,
             // Stats
             stats_get_detailed,
             stats_get_heatmap,
+            stats_get_daily_review,
+            stats_get_weekly_review,
             // Window
             #[cfg(target_os = "windows")]
             tray::panel::tray_panel_ready,
             #[cfg(target_os = "windows")]
             tray::panel::tray_panel_action,
+            #[cfg(target_os = "windows")]
+            tray::panel::widget_open_menu,
             window_set_visibility,
+            window_show_aux,
             window_apply_material,
             window_open_widget,
             window_widget_ready,

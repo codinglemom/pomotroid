@@ -26,11 +26,12 @@
   import DailyView from '$lib/components/stats/DailyView.svelte';
   import WeeklyView from '$lib/components/stats/WeeklyView.svelte';
   import YearlyView from '$lib/components/stats/YearlyView.svelte';
+  import ReviewView from '$lib/components/stats/ReviewView.svelte';
   import RewardWallet from '$lib/components/stats/RewardWallet.svelte';
   import Icon from '$lib/components/Icon.svelte';
-  import { WINDOW_NAVIGATE } from '$lib/utils/windows';
+  import { WINDOW_NAVIGATE, revealAuxOnReady } from '$lib/utils/windows';
 
-  type Tab = 'today' | 'week' | 'alltime' | 'wallet';
+  type Tab = 'today' | 'week' | 'alltime' | 'review' | 'wallet';
 
   let activeTab = $state<Tab>('today');
   let detailed = $state<DetailedStats | null>(null);
@@ -38,6 +39,7 @@
   let heatmapLoaded = $state(false);
   let walletFailure = $state(false);
   let statsYear = $state(new Date().getFullYear());
+  let reviewRefreshToken = $state(0);
 
   async function switchTab(tab: Tab) {
     activeTab = tab;
@@ -93,8 +95,7 @@
         // Present the populated first view with its final theme and local fonts.
         await tick();
         await document.fonts.ready;
-        await getCurrentWebviewWindow().show();
-        await getCurrentWebviewWindow().setFocus();
+        await revealAuxOnReady();
 
         void info(`[stats] initialized, theme=${activeTheme?.name ?? 'none'}`).catch(() => {});
       } catch (e) {
@@ -110,6 +111,7 @@
           try {
             detailed = await statsGetDetailed();
             if (heatmapLoaded) heatmap = await statsGetHeatmap();
+            reviewRefreshToken += 1;
           } catch (e) {
             await logError(`[stats] failed to refresh stats on focus: ${e}`);
           }
@@ -121,6 +123,7 @@
           try {
             detailed = await statsGetDetailed();
             if (heatmapLoaded) heatmap = await statsGetHeatmap();
+            reviewRefreshToken += 1;
           } catch (e) {
             await logError(`[stats] failed to refresh stats after round change: ${e}`);
           }
@@ -129,6 +132,7 @@
           try {
             detailed = await statsGetDetailed();
             if (heatmapLoaded) heatmap = await statsGetHeatmap();
+            reviewRefreshToken += 1;
           } catch (e) {
             await logError(`[stats] failed to refresh stats after session clear: ${e}`);
           }
@@ -232,6 +236,12 @@
       onclick={() => switchTab('alltime')}>{m.stats_tab_alltime()}</button
     >
     <button
+      class="tab"
+      class:active={activeTab === 'review'}
+      aria-current={activeTab === 'review' ? 'page' : undefined}
+      onclick={() => switchTab('review')}>{m.stats_tab_review()}</button
+    >
+    <button
       class="tab wallet-tab"
       class:active={activeTab === 'wallet'}
       aria-current={activeTab === 'wallet' ? 'page' : undefined}
@@ -253,6 +263,8 @@
       {#key statsYear}
         <YearlyView {heatmap} />
       {/key}
+    {:else if activeTab === 'review'}
+      <ReviewView refreshToken={reviewRefreshToken} />
     {:else}
       <RewardWallet />
     {/if}

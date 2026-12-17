@@ -1,11 +1,23 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { settings } from '$lib/stores/settings';
-  import { setSetting, resetSettings, clearSessionHistory, traySupported } from '$lib/ipc';
+  import {
+    setSetting,
+    resetSettings,
+    clearSessionHistory,
+    traySupported,
+    autostartGet,
+    autostartSet,
+    dataExportJson,
+    dataBackupDb,
+    openExportJsonDialog,
+    openBackupDbDialog,
+  } from '$lib/ipc';
   import SettingsToggle from '$lib/components/settings/SettingsToggle.svelte';
   import * as m from '$paraglide/messages.js';
   import { setLocale } from '$lib/locale.svelte.js';
-  import { isMac, isLinux } from '$lib/utils/platform';
+  import { isMac, isLinux, isWindows } from '$lib/utils/platform';
+  import type { StartMode } from '$lib/types';
 
   // Language options: value stored in DB, label shown in native language.
   const LANGUAGES = [
@@ -24,9 +36,84 @@
   // is hidden entirely when the library is absent so users can't enable a
   // feature that would crash the app.  Non-Linux platforms always support tray.
   let trayAvailable = $state(!isLinux);
+  let autostartEnabled = $state(false);
+  let autostartBusy = $state(false);
+  let dataStatus = $state('');
+  let dataError = $state('');
+  let dataBusy = $state(false);
+
   onMount(async () => {
     if (isLinux) trayAvailable = await traySupported();
+    if (isWindows) {
+      try {
+        autostartEnabled = await autostartGet();
+      } catch {
+        autostartEnabled = false;
+      }
+    }
   });
+
+  async function toggleAutostart() {
+    if (autostartBusy) return;
+    autostartBusy = true;
+    try {
+      autostartEnabled = await autostartSet(!autostartEnabled);
+    } finally {
+      autostartBusy = false;
+    }
+  }
+
+  async function selectStartMode(mode: StartMode) {
+    if (mode === 'tray' && !$settings.tray_icon_enabled) return;
+    const updated = await setSetting('start_mode', mode);
+    settings.set(updated);
+  }
+
+  function todayStamp(): string {
+    const now = new Date();
+    return [
+      now.getFullYear(),
+      String(now.getMonth() + 1).padStart(2, '0'),
+      String(now.getDate()).padStart(2, '0'),
+    ].join('-');
+  }
+
+  async function handleExportJson() {
+    if (dataBusy) return;
+    dataStatus = '';
+    dataError = '';
+    const path = await openExportJsonDialog(`pomotroid-export-${todayStamp()}.json`);
+    if (!path) return;
+    dataBusy = true;
+    try {
+      const summary = await dataExportJson(path);
+      dataStatus = m.system_export_json_done({
+        sessions: summary.sessions_count,
+        ledger: summary.ledger_count,
+      });
+    } catch {
+      dataError = m.system_data_action_failed();
+    } finally {
+      dataBusy = false;
+    }
+  }
+
+  async function handleBackupDb() {
+    if (dataBusy) return;
+    dataStatus = '';
+    dataError = '';
+    const path = await openBackupDbDialog(`pomotroid-backup-${todayStamp()}.db`);
+    if (!path) return;
+    dataBusy = true;
+    try {
+      await dataBackupDb(path);
+      dataStatus = m.system_backup_db_done();
+    } catch {
+      dataError = m.system_data_action_failed();
+    } finally {
+      dataBusy = false;
+    }
+  }
 
   let localPort = $state(String($settings.websocket_port));
   $effect(() => {
@@ -110,9 +197,10 @@
       />
     </div>
     <p class="note">
-      Listens on <code>ws://127.0.0.1:{$settings.websocket_port}/ws</code>. Send
-      <code>{'{ "type": "getState" }'}</code> to query the current timer state. Round changes are broadcast
-      automatically.
+      {m.system_websocket_note({
+        endpoint: `ws://127.0.0.1:${$settings.websocket_port}/ws`,
+        command: '{"type":"getState"}',
+      })}
     </p>
   {/if}
 
@@ -222,6 +310,44 @@
 
   <div class="group-heading">{m.system_group_window()}</div>
 
+  {#if isWindows}
+    <SettingsToggle
+      label={m.system_toggle_autostart()}
+      description={m.system_toggle_autostart_desc()}
+      checked={autostartEnabled}
+      onclick={toggleAutostart}
+    />
+  {/if}
+
+  <div class="row start-mode-row">
+    <div class="start-mode-meta">
+      <span class="label">{m.system_start_mode_label()}</span>
+      <span class="start-mode-desc">{m.system_start_mode_desc()}</span>
+    </div>
+    <div class="start-mode-options" role="group" aria-label={m.system_start_mode_label()}>
+      <button
+        type="button"
+        class="mode-btn"
+        class:active={$settings.start_mode === 'normal'}
+        onclick={() => selectStartMode('normal')}>{m.system_start_mode_normal()}</button
+      >
+      <button
+        type="button"
+        class="mode-btn"
+        class:active={$settings.start_mode === 'widget'}
+        onclick={() => selectStartMode('widget')}>{m.system_start_mode_widget()}</button
+      >
+      <button
+        type="button"
+        class="mode-btn"
+        class:active={$settings.start_mode === 'tray'}
+        disabled={!$settings.tray_icon_enabled}
+        title={!$settings.tray_icon_enabled ? m.system_start_mode_tray_requires() : undefined}
+        onclick={() => selectStartMode('tray')}>{m.system_start_mode_tray()}</button
+      >
+    </div>
+  </div>
+
   <SettingsToggle
     label={m.system_toggle_aot()}
     description={m.system_toggle_aot_desc()}
@@ -240,6 +366,17 @@
   <div class="group-heading">{m.system_group_data()}</div>
 
   <div class="data-group">
+    <button class="data-row" disabled={dataBusy} onclick={handleExportJson}>
+      <span>{m.system_export_json()}</span>
+    </button>
+    <button class="data-row" disabled={dataBusy} onclick={handleBackupDb}>
+      <span>{m.system_backup_db()}</span>
+    </button>
+    {#if dataStatus}
+      <p class="data-feedback ok" role="status">{dataStatus}</p>
+    {:else if dataError}
+      <p class="data-feedback err" role="alert">{dataError}</p>
+    {/if}
     {#if !confirmingClear}
       <button class="data-row" onclick={() => (confirmingClear = true)}>
         <span>Clear Session History</span>
@@ -303,6 +440,65 @@
     letter-spacing: 0.02em;
   }
 
+  .start-mode-row {
+    gap: 12px;
+  }
+
+  .start-mode-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .start-mode-desc {
+    font-size: 0.72rem;
+    color: var(--color-foreground-darker, var(--color-foreground));
+    opacity: 0.72;
+  }
+
+  .start-mode-options {
+    display: inline-flex;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .mode-btn {
+    border: 1px solid color-mix(in oklch, var(--color-foreground) 16%, transparent);
+    background: transparent;
+    color: var(--color-foreground-darker, var(--color-foreground));
+    font-size: 0.75rem;
+    padding: 5px 10px;
+    border-radius: 5px;
+    cursor: pointer;
+  }
+
+  .mode-btn.active {
+    background: var(--color-accent);
+    border-color: var(--color-accent);
+    color: var(--color-on-accent);
+    font-weight: 600;
+  }
+
+  .mode-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  .data-feedback {
+    padding: 8px 20px;
+    font-size: 0.75rem;
+    border-bottom: 1px solid var(--color-separator);
+  }
+
+  .data-feedback.ok {
+    color: var(--color-income);
+  }
+
+  .data-feedback.err {
+    color: var(--color-error);
+  }
+
   .port-input {
     background: var(--color-hover);
     border: 1px solid color-mix(in oklch, var(--color-foreground) 18%, transparent);
@@ -327,14 +523,6 @@
     opacity: 0.65;
     padding: 16px 20px;
     line-height: 1.6;
-  }
-
-  code {
-    font-family: monospace;
-    font-size: 0.75em;
-    background: color-mix(in oklch, var(--color-foreground) 12%, transparent);
-    padding: 1px 5px;
-    border-radius: 3px;
   }
 
   .lang-row {

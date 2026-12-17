@@ -254,11 +254,12 @@ pub fn create_tray(app: &AppHandle, state: &Arc<TrayState>) {
             TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
+                position,
                 ..
             } => {
                 #[cfg(target_os = "windows")]
                 panel::dismiss(tray_icon.app_handle());
-                crate::windows::toggle_from_tray(tray_icon.app_handle());
+                crate::windows::toggle_from_tray(tray_icon.app_handle(), position);
             }
             // tray-icon maps WM_RBUTTONUP to Up; Tauri's enum docs swap the labels.
             #[cfg(target_os = "windows")]
@@ -266,9 +267,10 @@ pub fn create_tray(app: &AppHandle, state: &Arc<TrayState>) {
                 button: MouseButton::Right,
                 button_state: MouseButtonState::Up,
                 rect,
+                position,
                 ..
             } => {
-                panel::open(tray_icon.app_handle(), rect);
+                panel::open(tray_icon.app_handle(), rect, position);
             }
             _ => {}
         });
@@ -331,7 +333,7 @@ fn attach_native_menu(
             }
             "show" => {
                 log::info!("[tray] show");
-                crate::windows::request_show(app);
+                crate::windows::request_show(app, None);
             }
             "exit" => {
                 log::info!("[tray] exit");

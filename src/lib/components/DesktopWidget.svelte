@@ -1,38 +1,56 @@
 <script lang="ts">
-  import { tick, untrack } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
   import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
   import { error as logError } from '@tauri-apps/plugin-log';
-  import { desktopWidgetReady, restoreMainWindow } from '$lib/ipc';
-  import type { TimerState, TimerStyle } from '$lib/types';
+  import { desktopWidgetReady, openWidgetMenu, restoreMainWindow, timerToggle } from '$lib/ipc';
+  import { isWindows } from '$lib/utils/platform';
+  import type { TimerState, TimerStyle, WidgetStyle } from '$lib/types';
   import * as m from '$paraglide/messages.js';
   import TimerDisplay from './TimerDisplay.svelte';
+  import ProgressWidgetFace from './ProgressWidgetFace.svelte';
 
   let {
     snapshot,
     round,
     styleName,
+    widgetStyle,
     countdown,
     ready,
   }: {
     snapshot: TimerState;
     round: string;
     styleName: TimerStyle;
+    widgetStyle: WidgetStyle;
     countdown: boolean;
     ready: boolean;
   } = $props();
 
-  let visibleStyle = $state<'flip' | 'nixie'>();
+  const compact = $derived(widgetStyle !== 'clock');
+  const clockStyle = $derived(styleName === 'flip' || styleName === 'nixie' ? styleName : null);
+  const canShow = $derived(compact || clockStyle !== null);
+  const fraction = $derived(
+    snapshot.total_secs > 0 ? snapshot.elapsed_secs / snapshot.total_secs : 0
+  );
+  const remainingText = $derived.by(() => {
+    const rem = Math.max(0, snapshot.total_secs - snapshot.elapsed_secs);
+    const mins = Math.floor(rem / 60);
+    const secs = rem % 60;
+    return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  });
+  const widgetTooltip = $derived(
+    compact ? m.widget_progress_tooltip({ remaining: remainingText }) : m.widget_clock_tooltip()
+  );
   let announcing = false;
   let restoring = $state(false);
   let restoreFailed = $state(false);
+  let dragCleanup: (() => void) | null = null;
 
   $effect(() => {
     if (!ready) return;
-    if (styleName !== 'flip' && styleName !== 'nixie') {
+    if (!canShow) {
       untrack(() => void restore());
       return;
     }
-    visibleStyle = styleName;
     if (!announcing) {
       announcing = true;
       void announceReady();
@@ -43,7 +61,7 @@
     try {
       await tick();
       await document.fonts.ready;
-      if (styleName !== 'flip' && styleName !== 'nixie') {
+      if (!canShow) {
         announcing = false;
         return;
       }
@@ -54,12 +72,14 @@
     }
   }
 
-  async function restore() {
+  async function restore(event?: MouseEvent) {
     if (restoring) return;
     restoring = true;
     restoreFailed = false;
     try {
-      await restoreMainWindow();
+      const clickPoint: [number, number] | undefined =
+        event && event.detail > 0 ? [event.clientX, event.clientY] : undefined;
+      await restoreMainWindow(clickPoint);
     } catch (error) {
       restoreFailed = true;
       void logError(`[widget] could not restore the main window: ${error}`).catch(() => {});
@@ -68,29 +88,80 @@
     }
   }
 
+  onDestroy(() => {
+    dragCleanup?.();
+  });
+
+  function isButtonTarget(target: EventTarget | null): boolean {
+    return target instanceof Element && target.closest('button') !== null;
+  }
+
   function startDragging(event: MouseEvent) {
-    if (event.button !== 0 || event.target !== event.currentTarget) return;
-    void getCurrentWebviewWindow()
-      .startDragging()
-      .catch((error) => {
-        void logError(`[widget] could not move desktop timer: ${error}`).catch(() => {});
-      });
+    if (event.button !== 0 || isButtonTarget(event.target)) return;
+    dragCleanup?.();
+    const startX = event.screenX;
+    const startY = event.screenY;
+
+    const cleanup = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      if (dragCleanup === cleanup) dragCleanup = null;
+    };
+    const onMove = (moveEvent: MouseEvent) => {
+      if (Math.hypot(moveEvent.screenX - startX, moveEvent.screenY - startY) < 4) return;
+      cleanup();
+      void getCurrentWebviewWindow()
+        .startDragging()
+        .catch((error) => {
+          void logError(`[widget] could not move desktop timer: ${error}`).catch(() => {});
+        });
+    };
+    const onUp = () => cleanup();
+
+    dragCleanup = cleanup;
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  }
+
+  function handleDoubleClick(event: MouseEvent) {
+    if (isButtonTarget(event.target)) return;
+    dragCleanup?.();
+    void timerToggle().catch((error) => {
+      void logError(`[widget] could not toggle timer: ${error}`).catch(() => {});
+    });
+  }
+
+  function showMenu(event: MouseEvent) {
+    if (!isWindows) return;
+    event.preventDefault();
+    void openWidgetMenu([event.clientX, event.clientY]).catch((error) => {
+      void logError(`[widget] could not open timer menu: ${error}`).catch(() => {});
+    });
   }
 </script>
 
 <div
   class="desktop-widget"
+  class:compact
   style="--round-color:var(--color-{round}); --round-ink:var(--color-on-{round})"
+  title={widgetTooltip}
   role="presentation"
   onmousedown={startDragging}
+  ondblclick={handleDoubleClick}
+  oncontextmenu={showMenu}
 >
-  {#if visibleStyle}
-    <TimerDisplay state={snapshot} styleName={visibleStyle} {countdown} widget />
+  {#if widgetStyle !== 'clock'}
+    <div class="progress-reading">
+      <ProgressWidgetFace styleName={widgetStyle} {fraction} />
+    </div>
+  {:else if clockStyle}
+    <TimerDisplay state={snapshot} styleName={clockStyle} {countdown} widget />
   {/if}
   <button
     class="restore"
+    class:failed={restoreFailed}
     aria-label={m.widget_restore()}
-    title={m.widget_restore()}
+    title={restoreFailed ? m.widget_restore_failed() : m.widget_restore()}
     aria-disabled={restoring}
     onclick={restore}
   >
@@ -109,7 +180,9 @@
       <path d="M6 3H3a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-3" />
     </svg>
   </button>
-  {#if restoreFailed}<span class="error" role="status">{m.widget_restore_failed()}</span>{/if}
+  {#if restoreFailed}
+    <span class={compact ? 'sr-only' : 'error'} role="status">{m.widget_restore_failed()}</span>
+  {/if}
 </div>
 
 <style>
@@ -127,6 +200,21 @@
   }
   .desktop-widget:active {
     cursor: grabbing;
+  }
+  .compact {
+    container-type: size;
+    grid-template-columns: minmax(0, 1fr) 18%;
+    grid-template-rows: 1fr;
+    gap: 0;
+    padding: 0;
+    background: transparent;
+  }
+  .progress-reading {
+    --progress-font: 44cqh;
+    display: flex;
+    justify-content: center;
+    filter: drop-shadow(0 1px 1px var(--color-background));
+    pointer-events: none;
   }
   .restore {
     grid-column: 2;
@@ -147,6 +235,37 @@
   .restore:focus-visible {
     background: var(--color-foreground);
     color: var(--color-background);
+  }
+  .compact .restore {
+    grid-row: 1;
+    width: 100%;
+    height: 64cqh;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--round-color);
+    box-shadow: none;
+    opacity: 0.48;
+  }
+  .compact:hover .restore,
+  .compact:focus-within .restore,
+  .compact .restore.failed {
+    opacity: 1;
+  }
+  .compact .restore svg {
+    width: 32cqh;
+    height: 32cqh;
+  }
+  .compact .restore:hover,
+  .compact .restore:focus-visible {
+    background: color-mix(in srgb, var(--round-color) 18%, transparent);
+  }
+  .compact .restore:focus-visible {
+    outline: 1px solid currentColor;
+    outline-offset: -1px;
+  }
+  .compact .restore.failed {
+    color: var(--color-error);
   }
   .restore[aria-disabled='true'] {
     cursor: wait;

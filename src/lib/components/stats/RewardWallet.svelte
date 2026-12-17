@@ -1,6 +1,13 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { walletGetSummary, walletGetLedger, walletGetIncomeHistory, walletSpend } from '$lib/ipc';
+  import {
+    walletGetSummary,
+    walletGetLedger,
+    walletGetIncomeHistory,
+    walletSpend,
+    walletUpdateExpenseNote,
+    walletDeleteExpense,
+  } from '$lib/ipc';
   import type { WalletSummary, WalletLedgerEntry, WalletIncomeHistory } from '$lib/types';
   import { money, parseMoney } from '$lib/utils/money';
   import { watchWallet } from '$lib/utils/wallet';
@@ -31,6 +38,62 @@
   let generation = 0;
   let disposed = false;
   let pendingSpend: { id: string; amount: number; note: string } | null = null;
+  let editingId = $state<number | null>(null);
+  let editingNote = $state('');
+  let confirmingDeleteId = $state<number | null>(null);
+  let mutatingEntry = $state(false);
+
+  function startEditNote(entry: WalletLedgerEntry) {
+    confirmingDeleteId = null;
+    editingId = entry.id;
+    editingNote = entry.note;
+    error = '';
+    status = '';
+  }
+
+  function cancelEditNote() {
+    editingId = null;
+    editingNote = '';
+  }
+
+  async function saveEditNote(id: number) {
+    if (mutatingEntry) return;
+    const trimmed = editingNote.trim();
+    if (!trimmed || [...trimmed].length > 500) {
+      error = m.wallet_invalid_note();
+      return;
+    }
+    mutatingEntry = true;
+    error = '';
+    try {
+      await walletUpdateExpenseNote(id, trimmed);
+      editingId = null;
+      editingNote = '';
+      status = m.wallet_note_updated();
+      await refresh();
+    } catch (e) {
+      error = expenseError(e);
+    } finally {
+      mutatingEntry = false;
+    }
+  }
+
+  async function confirmDeleteExpense(id: number) {
+    if (mutatingEntry) return;
+    mutatingEntry = true;
+    error = '';
+    try {
+      await walletDeleteExpense(id);
+      confirmingDeleteId = null;
+      if (editingId === id) cancelEditNote();
+      status = m.wallet_expense_reverted();
+      await refresh();
+    } catch (e) {
+      error = expenseError(e);
+    } finally {
+      mutatingEntry = false;
+    }
+  }
 
   function expenseError(e: unknown): string {
     const code = String(e);
@@ -276,7 +339,68 @@
                       {/if}
                     {:else}
                       <span>{m.wallet_expense()}</span>
-                      <small>{entry.note}</small>
+                      {#if editingId === entry.id}
+                        <div class="inline-edit">
+                          <input
+                            class="inline-note-input"
+                            maxlength="500"
+                            bind:value={editingNote}
+                            disabled={mutatingEntry}
+                            onkeydown={(e) => {
+                              if (e.key === 'Enter') void saveEditNote(entry.id);
+                              else if (e.key === 'Escape') cancelEditNote();
+                            }}
+                          />
+                          <button
+                            type="button"
+                            class="entry-action primary"
+                            disabled={mutatingEntry}
+                            onclick={() => void saveEditNote(entry.id)}>{m.ui_save()}</button
+                          >
+                          <button
+                            type="button"
+                            class="entry-action"
+                            disabled={mutatingEntry}
+                            onclick={cancelEditNote}>{m.ui_cancel()}</button
+                          >
+                        </div>
+                      {:else}
+                        <small>{entry.note}</small>
+                        <div class="entry-actions">
+                          {#if confirmingDeleteId === entry.id}
+                            <span class="confirm-hint">{m.wallet_revert_confirm()}</span>
+                            <button
+                              type="button"
+                              class="entry-action danger"
+                              disabled={mutatingEntry}
+                              onclick={() => void confirmDeleteExpense(entry.id)}
+                              >{m.wallet_revert_expense()}</button
+                            >
+                            <button
+                              type="button"
+                              class="entry-action"
+                              disabled={mutatingEntry}
+                              onclick={() => (confirmingDeleteId = null)}>{m.ui_cancel()}</button
+                            >
+                          {:else}
+                            <button
+                              type="button"
+                              class="entry-action"
+                              disabled={mutatingEntry}
+                              onclick={() => startEditNote(entry)}>{m.wallet_edit_note()}</button
+                            >
+                            <button
+                              type="button"
+                              class="entry-action danger"
+                              disabled={mutatingEntry}
+                              onclick={() => {
+                                editingId = null;
+                                confirmingDeleteId = entry.id;
+                              }}>{m.wallet_revert_expense()}</button
+                            >
+                          {/if}
+                        </div>
+                      {/if}
                     {/if}
                   </div>
                 </div>
@@ -663,6 +787,45 @@
     display: flex;
     justify-content: flex-end;
     gap: 8px;
+  }
+  .entry-actions,
+  .inline-edit {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-top: 6px;
+  }
+  .inline-note-input {
+    min-height: 28px;
+    padding: 4px 8px;
+    font-size: 12px;
+    max-width: 240px;
+  }
+  .entry-action {
+    border: 1px solid var(--color-separator);
+    background: transparent;
+    color: var(--color-foreground-darker);
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 4px;
+    cursor: pointer;
+  }
+  .entry-action:hover:not(:disabled) {
+    color: var(--color-foreground);
+    background: var(--color-hover);
+  }
+  .entry-action.primary {
+    color: var(--color-accent);
+    border-color: var(--color-accent);
+  }
+  .entry-action.danger:hover:not(:disabled) {
+    color: var(--color-error);
+    border-color: var(--color-error);
+  }
+  .confirm-hint {
+    font-size: 11px;
+    color: var(--color-error);
   }
   @media (max-width: 680px) {
     .summary {

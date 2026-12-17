@@ -1,5 +1,7 @@
+pub mod export;
 pub mod migrations;
 pub mod queries;
+pub mod review;
 pub mod wallet;
 
 use rusqlite::{Connection, Result};

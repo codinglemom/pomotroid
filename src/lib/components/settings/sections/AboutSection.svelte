@@ -10,7 +10,7 @@
   import * as m from '$paraglide/messages.js';
 
   const BASE_VERSION = '1.0.0';
-  const REPO = 'https://github.com/Splode/pomotroid';
+  const REPO = 'https://github.com/codinglemom/pomotroid';
 
   let version = $state('...');
 

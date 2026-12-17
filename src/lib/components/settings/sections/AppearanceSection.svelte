@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import type { Theme, TimerStyle } from '$lib/types';
+  import type { Settings, Theme } from '$lib/types';
   import { settings } from '$lib/stores/settings';
   import { applyTheme } from '$lib/stores/theme';
   import { getThemes, setSetting, onThemesChanged } from '$lib/ipc';
@@ -9,6 +9,7 @@
   import type { UnlistenFn } from '@tauri-apps/api/event';
   import * as m from '$paraglide/messages.js';
   import DeskClock from '../../DeskClock.svelte';
+  import ProgressWidgetFace from '../../ProgressWidgetFace.svelte';
 
   const timerStyles = [
     ['ring', m.appearance_timer_style_ring],
@@ -16,14 +17,20 @@
     ['nixie', m.appearance_timer_style_nixie],
     ['hourglass', m.appearance_timer_style_hourglass],
   ] as const;
+  const widgetStyles = [
+    ['clock', m.appearance_widget_style_clock],
+    ['progress-ring', m.appearance_widget_style_ring],
+    ['progress-pie', m.appearance_widget_style_pie],
+  ] as const;
+  type StyleSetting = 'timer_style' | 'widget_style' | 'widget_scale';
 
   let themes = $state<Theme[]>([]);
   let preview = $state<number | null>(null);
   let saving = $state(false);
   let saveFailed = $state(false);
   let transparency = $derived(preview ?? $settings.acrylic_transparency);
-  let savingTimerStyle = $state(false);
-  let timerStyleSaveFailed = $state(false);
+  let savingStyle = $state(false);
+  let styleSaveFailed = $state<StyleSetting | null>(null);
 
   $effect(() => {
     if (preview === null) return;
@@ -104,17 +111,21 @@
     if (t) await applyTheme(t);
   }
 
-  async function saveTimerStyle(style: TimerStyle) {
-    if (savingTimerStyle || style === $settings.timer_style) return;
-    savingTimerStyle = true;
-    timerStyleSaveFailed = false;
+  async function saveStyle<K extends StyleSetting>(key: K, style: Settings[K]) {
+    if (savingStyle || style === $settings[key]) return;
+    savingStyle = true;
+    styleSaveFailed = null;
     try {
-      settings.set(await setSetting('timer_style', style));
+      settings.set(await setSetting(key, String(style)));
     } catch {
-      timerStyleSaveFailed = true;
+      styleSaveFailed = key;
     } finally {
-      savingTimerStyle = false;
+      savingStyle = false;
     }
+  }
+
+  function preventStyleShortcut(event: KeyboardEvent) {
+    if (event.key === ' ' || event.key === 'Enter') event.stopPropagation();
   }
 
   // Light picker: save + apply only if light picker is currently active.
@@ -160,11 +171,9 @@
         class="mode-btn timer-style-btn"
         class:active={$settings.timer_style === style}
         aria-pressed={$settings.timer_style === style}
-        aria-disabled={savingTimerStyle}
-        onkeydown={(event) => {
-          if (event.key === ' ' || event.key === 'Enter') event.stopPropagation();
-        }}
-        onclick={() => saveTimerStyle(style)}
+        aria-disabled={savingStyle}
+        onkeydown={preventStyleShortcut}
+        onclick={() => saveStyle('timer_style', style)}
       >
         <span>{label()}</span>
         <div class="face-preview" aria-hidden="true">
@@ -208,8 +217,73 @@
       </button>
     {/each}
   </div>
-  {#if timerStyleSaveFailed}
-    <div class="timer-style-error" role="alert">{m.appearance_timer_style_save_failed()}</div>
+  {#if styleSaveFailed === 'timer_style'}
+    <div class="style-error" role="alert">{m.appearance_timer_style_save_failed()}</div>
+  {/if}
+
+  <div class="group-label" id="widget-style-label">{m.appearance_widget_style()}</div>
+  <div
+    class="mode-selector widget-style-selector"
+    role="group"
+    aria-labelledby="widget-style-label"
+  >
+    {#each widgetStyles as [style, label] (style)}
+      <button
+        type="button"
+        class="mode-btn timer-style-btn"
+        class:active={$settings.widget_style === style}
+        aria-pressed={$settings.widget_style === style}
+        aria-disabled={savingStyle}
+        onkeydown={preventStyleShortcut}
+        onclick={() => saveStyle('widget_style', style)}
+      >
+        <span>{label()}</span>
+        <div class="widget-preview" aria-hidden="true">
+          {#if style === 'clock'}
+            <div class="mini-face">
+              <DeskClock
+                styleName={$settings.timer_style === 'flip' ? 'flip' : 'nixie'}
+                display="14:00"
+                remainingFraction={0.56}
+              />
+            </div>
+          {:else}
+            <div class="progress-preview">
+              <ProgressWidgetFace
+                styleName={style}
+                fraction={style === 'progress-ring' ? 0.19 : 0.41}
+              />
+            </div>
+          {/if}
+        </div>
+      </button>
+    {/each}
+  </div>
+  {#if styleSaveFailed === 'widget_style'}
+    <div class="style-error" role="alert">{m.appearance_widget_style_save_failed()}</div>
+  {/if}
+  {#if $settings.widget_style !== 'clock'}
+    <div class="group-label" id="widget-scale-label">{m.appearance_widget_scale()}</div>
+    <div
+      class="mode-selector widget-scale-selector"
+      role="group"
+      aria-labelledby="widget-scale-label"
+    >
+      {#each [100, 125, 150, 175, 200] as scale (scale)}
+        <button
+          type="button"
+          class="mode-btn"
+          class:active={$settings.widget_scale === scale}
+          aria-pressed={$settings.widget_scale === scale}
+          aria-disabled={savingStyle}
+          onkeydown={preventStyleShortcut}
+          onclick={() => saveStyle('widget_scale', scale)}>{scale}%</button
+        >
+      {/each}
+    </div>
+    {#if styleSaveFailed === 'widget_scale'}
+      <div class="style-error" role="alert">{m.appearance_widget_style_save_failed()}</div>
+    {/if}
   {/if}
 
   {#if isWindows}
@@ -680,10 +754,16 @@
     min-height: 36px;
     text-align: center;
   }
-  .timer-style-selector {
+  .timer-style-selector,
+  .widget-style-selector {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 8px;
+  }
+  .timer-style-selector {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  .widget-style-selector {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
   .face-preview {
     display: grid;
@@ -696,7 +776,25 @@
     width: 250px;
     zoom: 0.32;
   }
-  .timer-style-error {
+  .widget-preview {
+    display: grid;
+    place-items: center;
+    width: 100%;
+    height: 32px;
+    pointer-events: none;
+  }
+  .progress-preview {
+    display: grid;
+    place-items: center;
+  }
+  .widget-scale-selector {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+  .widget-scale-selector .mode-btn {
+    text-align: center;
+    min-width: 0;
+  }
+  .style-error {
     margin: 0 24px 8px;
     font-size: 12px;
   }

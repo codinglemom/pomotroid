@@ -8,6 +8,52 @@
   const MAX_SECS = 5400; // 90:00
   const MAX_ROUNDS = 12;
 
+  interface TimerPreset {
+    id: string;
+    work: number;
+    shortBreak: number;
+    longBreak: number;
+    label: () => string;
+  }
+
+  const PRESETS: TimerPreset[] = [
+    {
+      id: 'classic',
+      work: 25 * 60,
+      shortBreak: 5 * 60,
+      longBreak: 15 * 60,
+      label: () => m.timer_preset_classic(),
+    },
+    {
+      id: 'deep',
+      work: 45 * 60,
+      shortBreak: 10 * 60,
+      longBreak: 20 * 60,
+      label: () => m.timer_preset_deep(),
+    },
+    {
+      id: 'paper',
+      work: 50 * 60,
+      shortBreak: 10 * 60,
+      longBreak: 20 * 60,
+      label: () => m.timer_preset_paper(),
+    },
+    {
+      id: 'immersion',
+      work: 90 * 60,
+      shortBreak: 15 * 60,
+      longBreak: 30 * 60,
+      label: () => m.timer_preset_immersion(),
+    },
+  ];
+
+  async function applyPreset(preset: TimerPreset) {
+    let updated = await setSetting('time_work_secs', String(preset.work));
+    updated = await setSetting('time_short_break_secs', String(preset.shortBreak));
+    updated = await setSetting('time_long_break_secs', String(preset.longBreak));
+    settings.set(updated);
+  }
+
   // Slider positions (whole minutes) derived from stored seconds.
   let workMins = $derived(Math.round($settings.time_work_secs / 60));
   let shortMins = $derived(Math.round($settings.time_short_break_secs / 60));
@@ -81,6 +127,27 @@
 </script>
 
 <div class="section">
+  <!-- Quick duration presets -->
+  <div class="preset-row">
+    <span class="slider-label">{m.timer_presets_label()}</span>
+    <div class="preset-list" role="group" aria-label={m.timer_presets_label()}>
+      {#each PRESETS as preset (preset.id)}
+        {@const active =
+          $settings.time_work_secs === preset.work &&
+          $settings.time_short_break_secs === preset.shortBreak}
+        <button
+          type="button"
+          class="preset-btn"
+          class:active
+          aria-pressed={active}
+          onclick={() => void applyPreset(preset)}
+        >
+          {preset.label()}
+        </button>
+      {/each}
+    </div>
+  </div>
+
   <!-- Focus -->
   <div class="slider-row">
     <div class="slider-meta">
@@ -434,5 +501,42 @@
   .break-body.disabled {
     opacity: 0.4;
     pointer-events: none;
+  }
+
+  .preset-row {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 14px 20px 12px;
+    border-bottom: 1px solid var(--color-separator);
+  }
+
+  .preset-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .preset-btn {
+    border: 1px solid color-mix(in oklch, var(--color-foreground) 16%, transparent);
+    background: transparent;
+    color: var(--color-foreground-darker, var(--color-foreground));
+    font-size: 0.76rem;
+    padding: 5px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .preset-btn:hover {
+    color: var(--color-foreground);
+    background: var(--color-hover);
+  }
+
+  .preset-btn.active {
+    background: var(--color-accent);
+    border-color: var(--color-accent);
+    color: var(--color-on-accent);
+    font-weight: 600;
   }
 </style>

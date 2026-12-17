@@ -291,6 +291,44 @@ pub fn spend(conn: &Connection, amount: i64, note: &str, request_id: &str) -> Re
     Ok(())
 }
 
+/// Update the note on an existing expense row. Income rows are immutable.
+pub fn update_expense_note(conn: &Connection, id: i64, note: &str) -> Result<()> {
+    if !(1..=MAX_MINOR).contains(&id) {
+        return Err("wallet_invalid_request".into());
+    }
+    let note = note.trim();
+    if note.is_empty() || note.chars().count() > 500 {
+        return Err("wallet_invalid_note".into());
+    }
+    let updated = conn
+        .execute(
+            "UPDATE reward_ledger SET note = ?1 WHERE id = ?2 AND kind = 'expense'",
+            params![note, id],
+        )
+        .map_err(db_error)?;
+    if updated == 0 {
+        return Err("wallet_entry_not_found".into());
+    }
+    Ok(())
+}
+
+/// Revert an accidental expense row. Income rows cannot be deleted.
+pub fn delete_expense(conn: &Connection, id: i64) -> Result<()> {
+    if !(1..=MAX_MINOR).contains(&id) {
+        return Err("wallet_invalid_request".into());
+    }
+    let deleted = conn
+        .execute(
+            "DELETE FROM reward_ledger WHERE id = ?1 AND kind = 'expense'",
+            params![id],
+        )
+        .map_err(db_error)?;
+    if deleted == 0 {
+        return Err("wallet_entry_not_found".into());
+    }
+    Ok(())
+}
+
 pub fn ledger(conn: &Connection, before_id: Option<i64>) -> Result<LedgerPage> {
     if before_id.is_some_and(|v| !(1..=MAX_MINOR).contains(&v)) {
         return Err("wallet_invalid_request".into());
@@ -760,5 +798,46 @@ mod tests {
         let next = session(&conn, "work", 60, Some(600));
         assert!(next > active);
         assert_eq!(queries::clear_session_history(&conn, None).unwrap(), 1);
+    }
+
+    #[test]
+    fn expense_note_edit_and_delete_restore_balance_and_protect_income() {
+        let conn = setup();
+        let s = session(&conn, "work", 3600, Some(2000));
+        complete_session(&conn, s, true).unwrap();
+        spend(&conn, 650, "奶茶", "req-edit-del-1").unwrap();
+
+        let page = ledger(&conn, None).unwrap();
+        let expense_id = page.entries.iter().find(|e| e.kind == "expense").unwrap().id;
+        let income_id = page.entries.iter().find(|e| e.kind == "income").unwrap().id;
+
+        update_expense_note(&conn, expense_id, "美式咖啡").unwrap();
+        let refreshed = ledger(&conn, None).unwrap();
+        assert_eq!(
+            refreshed.entries.iter().find(|e| e.id == expense_id).unwrap().note,
+            "美式咖啡"
+        );
+        assert_eq!(
+            update_expense_note(&conn, expense_id, "   ").unwrap_err(),
+            "wallet_invalid_note"
+        );
+        assert_eq!(
+            update_expense_note(&conn, income_id, "tamper").unwrap_err(),
+            "wallet_entry_not_found"
+        );
+        assert_eq!(
+            delete_expense(&conn, income_id).unwrap_err(),
+            "wallet_entry_not_found"
+        );
+
+        delete_expense(&conn, expense_id).unwrap();
+        let totals = summary(&conn).unwrap();
+        assert_eq!(totals.income_minor, 2000);
+        assert_eq!(totals.expense_minor, 0);
+        assert_eq!(totals.balance_minor, 2000);
+        assert_eq!(
+            delete_expense(&conn, expense_id).unwrap_err(),
+            "wallet_entry_not_found"
+        );
     }
 }

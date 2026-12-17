@@ -81,12 +81,14 @@
             rx="2"
             class="bar"
             class:bar-empty={count === 0}
-          />
+          >
+            <title>{`${String(h).padStart(2, '0')}:00 · ${count}`}</title>
+          </rect>
 
           <!-- Hour label (every 6 hours) -->
           {#if hourLabels.includes(h)}
             <text x={x + BAR_W / 2} y={CHART_H + 18} text-anchor="middle" class="hour-label"
-              >{h === 0 ? '12a' : h === 12 ? '12p' : h < 12 ? `${h}a` : `${h - 12}p`}</text
+              >{`${String(h).padStart(2, '0')}:00`}</text
             >
           {/if}
         {/each}

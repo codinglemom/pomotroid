@@ -123,6 +123,7 @@
     {snapshot}
     {round}
     styleName={$settings.timer_style === 'ring' ? 'nixie' : $settings.timer_style}
+    widgetStyle={$settings.widget_style}
     countdown={$settings.dial_countdown}
     ready={widgetSettingsReady && hydrated}
   />

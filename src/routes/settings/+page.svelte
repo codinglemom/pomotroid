@@ -16,7 +16,7 @@
   import AppearanceSection from '$lib/components/settings/sections/AppearanceSection.svelte';
   import NotificationsSection from '$lib/components/settings/sections/NotificationsSection.svelte';
   import RewardsSection from '$lib/components/settings/sections/RewardsSection.svelte';
-  import { WINDOW_NAVIGATE } from '$lib/utils/windows';
+  import { WINDOW_NAVIGATE, revealAuxOnReady } from '$lib/utils/windows';
   import ShortcutsSection from '$lib/components/settings/sections/ShortcutsSection.svelte';
   import SystemSection from '$lib/components/settings/sections/SystemSection.svelte';
   import AboutSection from '$lib/components/settings/sections/AboutSection.svelte';
@@ -113,8 +113,7 @@
         // Flush localized controls and wait for local fonts before revealing the window.
         await tick();
         await document.fonts.ready;
-        await getCurrentWebviewWindow().show();
-        await getCurrentWebviewWindow().setFocus();
+        await revealAuxOnReady();
       } catch (e) {
         await logError(`[settings] initialization failed: ${e}`);
         throw e;

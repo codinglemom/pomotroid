@@ -8,8 +8,9 @@ use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use std::sync::Arc;
 
 use crate::audio::{AlertSounds, AudioManager, CustomAudioInfo};
+use crate::autostart;
 use crate::notifications;
-use crate::db::{queries, wallet, DbState};
+use crate::db::{export, queries, review, wallet, DbState};
 use crate::settings::{self, Settings};
 use crate::shortcuts;
 use crate::themes::{self, Theme};
@@ -91,6 +92,15 @@ pub fn settings_set(
     if key == "timer_style" {
         value.parse::<settings::TimerStyle>()?;
     }
+    if key == "widget_style" {
+        settings::validate_widget_style(&value)?;
+    }
+    if key == "widget_scale" {
+        settings::parse_widget_scale(&value)?;
+    }
+    if key == "start_mode" {
+        settings::validate_start_mode(&value)?;
+    }
     log::debug!("[settings] set {key}={value}");
     let new_settings = {
         let conn = db.lock().map_err(|e| e.to_string())?;
@@ -104,6 +114,9 @@ pub fn settings_set(
         if key == "tray_icon_enabled" && value == "false" {
             settings::save_setting(&conn, "min_to_tray", "false").map_err(|e| e.to_string())?;
             settings::save_setting(&conn, "min_to_tray_on_close", "false").map_err(|e| e.to_string())?;
+            if settings::get_setting(&conn, "start_mode").as_deref() == Some("tray") {
+                settings::save_setting(&conn, "start_mode", "normal").map_err(|e| e.to_string())?;
+            }
         }
         settings::load(&conn).map_err(|e| {
             log::error!("[settings] failed to reload after save: {e}");
@@ -111,7 +124,10 @@ pub fn settings_set(
         })?
     };
 
-    if key == "timer_style" {
+    if matches!(key.as_str(), "timer_style" | "widget_style" | "widget_scale") {
+        if key != "timer_style" {
+            queue_widget_size_sync(&app);
+        }
         app.emit("settings:changed", &new_settings).ok();
         return Ok(new_settings);
     }
@@ -297,8 +313,19 @@ pub fn settings_reset_defaults(
         *tray_state.colors.lock().unwrap() = tray::TrayColors::from_colors_map(&theme.colors);
     }
     shortcuts::register_all(&app, &new_settings);
+    queue_widget_size_sync(&app);
     app.emit("settings:changed", &new_settings).ok();
     Ok(new_settings)
+}
+
+fn queue_widget_size_sync(app: &AppHandle) {
+    let app = app.clone();
+    // Native window queries must run off the event loop and outside the DB lock.
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Err(error) = crate::windows::sync_widget_size(&app) {
+            log::error!("[window] could not resize desktop timer: {error}");
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -384,6 +411,75 @@ pub fn wallet_spend(db: State<'_, DbState>, app: AppHandle, amount_minor: i64, n
     Ok(())
 }
 
+#[tauri::command]
+pub fn wallet_update_expense_note(
+    db: State<'_, DbState>,
+    app: AppHandle,
+    id: i64,
+    note: String,
+) -> Result<(), String> {
+    {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        wallet::update_expense_note(&conn, id, &note)
+            .inspect_err(|e| log::error!("[wallet] expense note update failed: {e}"))?;
+    }
+    log::info!("[wallet] expense note updated: id={id}");
+    app.emit("wallet:changed", ()).ok();
+    Ok(())
+}
+
+#[tauri::command]
+pub fn wallet_delete_expense(
+    db: State<'_, DbState>,
+    app: AppHandle,
+    id: i64,
+) -> Result<(), String> {
+    {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        wallet::delete_expense(&conn, id)
+            .inspect_err(|e| log::error!("[wallet] expense deletion failed: {e}"))?;
+    }
+    log::info!("[wallet] expense reverted: id={id}");
+    app.emit("wallet:changed", ()).ok();
+    Ok(())
+}
+
+#[tauri::command]
+pub fn data_export_json(
+    db: State<'_, DbState>,
+    dest_path: String,
+) -> Result<export::ExportSummary, String> {
+    let conn = db.lock().map_err(|e| e.to_string())?;
+    export::export_json(&conn, std::path::Path::new(&dest_path))
+        .inspect_err(|e| log::error!("[data] JSON export failed: {e}"))
+}
+
+#[tauri::command]
+pub fn data_backup_db(
+    db: State<'_, DbState>,
+    app: AppHandle,
+    dest_path: String,
+) -> Result<(), String> {
+    let active_db = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("pomotroid.db");
+    let conn = db.lock().map_err(|e| e.to_string())?;
+    export::backup_database(&conn, &active_db, std::path::Path::new(&dest_path))
+        .inspect_err(|e| log::error!("[data] DB backup failed: {e}"))
+}
+
+#[tauri::command]
+pub fn autostart_get() -> Result<bool, String> {
+    autostart::is_enabled()
+}
+
+#[tauri::command]
+pub fn autostart_set(enabled: bool) -> Result<bool, String> {
+    autostart::set_enabled(enabled)
+}
+
 // CMD-05 — Stats commands
 // ---------------------------------------------------------------------------
 
@@ -430,6 +526,30 @@ pub fn stats_get_heatmap(db: State<'_, DbState>) -> Result<HeatmapStats, String>
     })
 }
 
+/// Daily review summary and rhythm analytics for a local calendar date (defaults to today).
+#[tauri::command]
+pub fn stats_get_daily_review(
+    db: State<'_, DbState>,
+    date: Option<String>,
+) -> Result<review::DailyReview, String> {
+    let conn = db.lock().map_err(|e| e.to_string())?;
+    review::get_daily_review(&conn, date.as_deref()).inspect_err(|e| {
+        log::error!("[stats] failed to query daily review: {e}");
+    })
+}
+
+/// Weekly review summary (Monday–Sunday) for `week_offset` (0 = this week, -1 = last week).
+#[tauri::command]
+pub fn stats_get_weekly_review(
+    db: State<'_, DbState>,
+    week_offset: Option<i32>,
+) -> Result<review::WeeklyReview, String> {
+    let conn = db.lock().map_err(|e| e.to_string())?;
+    review::get_weekly_review(&conn, week_offset.unwrap_or(0)).inspect_err(|e| {
+        log::error!("[stats] failed to query weekly review: {e}");
+    })
+}
+
 // ---------------------------------------------------------------------------
 // CMD-05 — Window commands
 // ---------------------------------------------------------------------------
@@ -453,6 +573,23 @@ fn require_window(window: &WebviewWindow, label: &str) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub async fn window_show_aux(
+    window: WebviewWindow,
+    label: String,
+    screen: Option<[f64; 2]>,
+) -> Result<(), String> {
+    if !matches!(window.label(), "main" | "settings" | "stats")
+        || !matches!(label.as_str(), "settings" | "stats")
+    {
+        return Err("expected a settings or statistics window".into());
+    }
+    let target = window.get_webview_window(&label).ok_or("window missing")?;
+    tauri::async_runtime::spawn_blocking(move || crate::windows::show_aux(&target, screen))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn window_open_widget(window: WebviewWindow) -> Result<(), String> {
     require_window(&window, "main")?;
     tauri::async_runtime::spawn_blocking(move || crate::windows::open_widget(&window))
@@ -469,9 +606,12 @@ pub async fn window_widget_ready(window: WebviewWindow) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn window_restore_main(window: WebviewWindow) -> Result<(), String> {
+pub async fn window_restore_main(
+    window: WebviewWindow,
+    click_point: Option<[f64; 2]>,
+) -> Result<(), String> {
     require_window(&window, "widget")?;
-    tauri::async_runtime::spawn_blocking(move || crate::windows::restore_main(&window))
+    tauri::async_runtime::spawn_blocking(move || crate::windows::restore_main(&window, click_point))
         .await
         .map_err(|e| e.to_string())?
 }
